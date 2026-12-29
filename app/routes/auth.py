@@ -151,9 +151,12 @@ def _cookie_cleanup_domains() -> list[str | None]:
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for") or request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    # X-Forwarded-For is client-spoofable unless a trusted proxy sets it;
+    # trusting it unconditionally nullified the (email, IP) login lockout.
+    if getattr(settings, "TRUST_PROXY_HEADERS", False):
+        forwarded = request.headers.get("x-forwarded-for") or request.headers.get("X-Forwarded-For")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
     return request.client.host if request.client else "127.0.0.1"
 
 
@@ -218,7 +221,7 @@ def _set_auth_cookie(response: Response, token: str) -> None:
         httponly=True,
         secure=settings.ENVIRONMENT.lower() == "production",
         samesite="lax",
-        max_age=604800,
+        max_age=settings.JWT_EXPIRE_MINUTES * 60,
         path="/",
         domain=cookie_domain,
     )
@@ -228,7 +231,7 @@ def _set_auth_cookie(response: Response, token: str) -> None:
         httponly=False,
         secure=settings.ENVIRONMENT.lower() == "production",
         samesite="lax",
-        max_age=604800,
+        max_age=settings.JWT_EXPIRE_MINUTES * 60,
         path="/",
         domain=cookie_domain,
     )
@@ -245,7 +248,11 @@ def generate_otp() -> str:
 
 
 def hash_otp(otp: str) -> str:
-    return hashlib.sha256(otp.encode("utf-8")).hexdigest()
+    # HMAC with a server secret: a bare SHA-256 of a 6-digit code is
+    # trivially reversible from a database leak.
+    return hmac.new(
+        settings.JWT_SECRET.encode("utf-8"), otp.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
 
 
 def _normalize_text(value: str | None, limit: int) -> str:
@@ -257,6 +264,8 @@ def _build_display_name(first_name: str, last_name: str) -> str:
 
 
 def _validate_password_strength(password: str) -> None:
+    if len(password) > 128:
+        raise HTTPException(status_code=400, detail="Password must be 128 characters or fewer")
     if len(password) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters long")
     if not any(char.isupper() for char in password):
@@ -352,13 +361,18 @@ def _collect_instagram_account_ids(
     )
 
 
-def create_oauth_state(user_id: str) -> str:
+def create_oauth_state(user_id: str, nonce: str | None = None) -> str:
     expire = _utcnow() + timedelta(minutes=10)
-    payload = {"sub": user_id, "exp": expire, "type": "instagram_oauth_state"}
+    payload = {
+        "sub": user_id,
+        "exp": expire,
+        "type": "instagram_oauth_state",
+        "nonce": nonce or secrets.token_urlsafe(24),
+    }
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 
 
-def decode_oauth_state(state: str) -> str:
+def decode_oauth_state(state: str, expected_nonce: str | None = None) -> str:
     try:
         payload = jwt.decode(state, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
     except jwt.ExpiredSignatureError:
@@ -371,6 +385,14 @@ def decode_oauth_state(state: str) -> str:
 
     user_id = payload.get("sub")
     if not user_id:
+        raise HTTPException(status_code=400, detail="Invalid OAuth state")
+    # The state must be bound to the browser that initiated OAuth (nonce
+    # cookie set at initiate time); an unbound state enables
+    # account-linking CSRF against a victim's Instagram.
+    state_nonce = str(payload.get("nonce") or "")
+    if expected_nonce is not None and (
+        not state_nonce or not hmac.compare_digest(state_nonce, expected_nonce)
+    ):
         raise HTTPException(status_code=400, detail="Invalid OAuth state")
     return user_id
 
@@ -419,9 +441,12 @@ async def get_current_user(request: Request, db=Depends(get_db)):
 
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
-        if not user.get("is_active", True):
+        if not user.get("is_active", True) or user.get("deleted_at"):
             raise HTTPException(status_code=401, detail="Account has been deactivated")
-        token_session_version = int(payload.get("sv") or 0)
+        try:
+            token_session_version = int(payload.get("sv") or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=401, detail="Invalid credentials")
         if token_session_version != _session_version(user):
             raise HTTPException(status_code=401, detail="Session expired")
         return user
@@ -459,8 +484,10 @@ async def register(request: Request, data: UserCreate, db=Depends(get_db)):
             otp_expires = now + timedelta(minutes=5)
             unverified_expires = now + timedelta(hours=24)
 
+            # Do NOT overwrite hashed_password here: anyone can re-register
+            # an unverified email, and replacing the pending credential
+            # lets an attacker plant a password the victim then verifies.
             update_data: dict[str, Any] = {
-                "hashed_password": hash_password(data.password),
                 "otp_hash": hash_otp(otp),
                 "otp_expires_at": otp_expires,
                 "otp_attempts": 0,
@@ -565,16 +592,21 @@ async def verify_email(request: Request, data: OTPVerifyRequest, db=Depends(get_
     if len(otp) != 6 or not otp.isdigit():
         raise HTTPException(status_code=400, detail="OTP must be a 6-digit code")
 
-    if int(user.get("otp_attempts", 0)) >= 3:
-        raise HTTPException(status_code=429, detail="Too many invalid attempts. Request a new code.")
-
     otp_expires_at = _as_aware_utc(user.get("otp_expires_at"))
     if not otp_expires_at or _utcnow() > otp_expires_at:
         raise HTTPException(status_code=400, detail="Code expired. Request a new one.")
 
+    # Atomically consume an attempt before comparing, so parallel
+    # guesses cannot all pass the attempts check.
+    consumed = await db.users.update_one(
+        {"_id": user["_id"], "otp_attempts": {"$lt": 3}},
+        {"$inc": {"otp_attempts": 1}},
+    )
+    if not getattr(consumed, "matched_count", 0):
+        raise HTTPException(status_code=429, detail="Too many invalid attempts. Request a new code.")
+
     expected_hash = user.get("otp_hash")
     if not expected_hash or not hmac.compare_digest(hash_otp(otp), str(expected_hash)):
-        await db.users.update_one({"_id": user["_id"]}, {"$inc": {"otp_attempts": 1}})
         raise HTTPException(status_code=400, detail="Invalid verification code")
 
     await db.users.update_one(
@@ -668,6 +700,12 @@ async def forgot_password_request(request: Request, data: ForgotPasswordRequest,
         pwd_ctx.verify("dummy_password", _DUMMY_HASH)
         return response
 
+    # Per-email cooldown: repeated requests must not flood the inbox or
+    # perpetually invalidate the legitimate reset link.
+    last_request = _as_aware_utc(user.get("password_reset_requested_at"))
+    if last_request and (_utcnow() - last_request).total_seconds() < 60:
+        return response
+
     reset_token = _create_password_reset_token(email)
     token_hash = hashlib.sha256(reset_token.encode("utf-8")).hexdigest()
     await db.users.update_one(
@@ -676,6 +714,7 @@ async def forgot_password_request(request: Request, data: ForgotPasswordRequest,
             "$set": {
                 "password_reset_token_hash": token_hash,
                 "password_reset_token_used": False,
+                "password_reset_requested_at": _utcnow(),
             }
         },
     )
@@ -688,7 +727,9 @@ async def forgot_password_request(request: Request, data: ForgotPasswordRequest,
 
     email_sent = await send_password_reset_email(email, reset_url)
     if not email_sent:
-        raise HTTPException(status_code=503, detail="Password reset email is temporarily unavailable")
+        # Generic response either way: a distinct error here is an
+        # account-existence oracle.
+        logger.warning("Password reset email could not be sent")
 
     return response
 
@@ -718,8 +759,13 @@ async def forgot_password_reset(request: Request, data: ResetPasswordRequest, db
     if token_used or not stored_hash or not hmac.compare_digest(stored_hash, incoming_hash):
         raise HTTPException(status_code=400, detail="Password reset link is invalid or has already been used.")
 
-    await db.users.update_one(
-        {"_id": user["_id"]},
+    # Atomically claim the token so concurrent resets cannot both succeed.
+    claimed = await db.users.update_one(
+        {
+            "_id": user["_id"],
+            "password_reset_token_hash": incoming_hash,
+            "password_reset_token_used": False,
+        },
         {
             "$set": {
                 "hashed_password": hash_password(password),
@@ -733,6 +779,13 @@ async def forgot_password_reset(request: Request, data: ResetPasswordRequest, db
             },
         },
     )
+    if not getattr(claimed, "matched_count", 0):
+        raise HTTPException(status_code=400, detail="Password reset link is invalid or has already been used.")
+    # A user who reset while locked out should be able to sign in.
+    try:
+        await db.login_lockouts.delete_many({"email": email})
+    except Exception:
+        pass
 
     return {"message": "Password updated successfully. You can now sign in."}
 
@@ -748,24 +801,31 @@ async def login(request: Request, data: UserLoginRequest, db=Depends(get_db)):
 
     user = await db.users.find_one({"email": email})
 
-    if user and not user.get("is_active", True):
-        raise HTTPException(status_code=403, detail="Account has been deactivated.")
-
-    if user and str(user.get("oauth_provider") or "").lower() == "google":
-        raise HTTPException(
-            status_code=400,
-            detail="This account was registered using Google Sign-In. Please sign in with Google.",
-        )
-
     # Key lockout on (email + IP)
     if await _is_login_locked_for_email_ip(db, email, client_ip):
         raise HTTPException(status_code=429, detail="Too many login attempts. Try again later.")
 
-    if not user or not verify_password(data.password, user["hashed_password"]):
+    # Verify the password before revealing provider/deactivated state:
+    # distinct pre-verification responses are an enumeration oracle.
+    stored_hash = (user or {}).get("hashed_password") or _DUMMY_HASH
+    try:
+        password_ok = bool(user) and verify_password(data.password, stored_hash)
+    except Exception:
+        password_ok = False
+    if not password_ok:
         if not user:
             pwd_ctx.verify(data.password or "dummy", _DUMMY_HASH)
         await _record_failed_login_attempt(db, email, client_ip, user=user)
         raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if not user.get("is_active", True) or user.get("deleted_at"):
+        raise HTTPException(status_code=403, detail="Account has been deactivated.")
+
+    if str(user.get("oauth_provider") or "").lower() == "google":
+        raise HTTPException(
+            status_code=400,
+            detail="This account was registered using Google Sign-In. Please sign in with Google.",
+        )
 
     if not user.get("email_verified", False):
         raise HTTPException(status_code=403, detail="Email not verified. Check your inbox for OTP.")
@@ -840,9 +900,9 @@ async def logout(request: Request, db=Depends(get_db)):
             token = auth_header.split(" ", 1)[1].strip()
     if token:
         try:
-            payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM], options={"verify_exp": False})
+            payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
             user_id = payload.get("sub")
-            if user_id:
+            if user_id and payload.get("typ") == "session":
                 await db.users.update_one(
                     {"_id": ObjectId(user_id)},
                     {"$inc": {"session_version": 1}},
@@ -859,8 +919,19 @@ async def logout(request: Request, db=Depends(get_db)):
 # ── Instagram OAuth ───────────────────────────────────────────────────────────
 
 @router.get("/instagram/initiate")
-async def instagram_initiate(user=Depends(get_current_user)):
-    state = create_oauth_state(str(user["_id"]))
+async def instagram_initiate(response: Response, user=Depends(get_current_user)):
+    nonce = secrets.token_urlsafe(24)
+    state = create_oauth_state(str(user["_id"]), nonce=nonce)
+    response.set_cookie(
+        key="pg_ig_oauth_nonce",
+        value=nonce,
+        httponly=True,
+        secure=settings.ENVIRONMENT.lower() == "production",
+        samesite="lax",
+        max_age=600,
+        path="/auth/instagram",
+        domain=_shared_cookie_domain(),
+    )
     redirect_uri = _instagram_redirect_uri()
     # Use IG_APP_ID (Instagram sub-app) for instagram.com/oauth/authorize
     # Fall back to META_APP_ID only if IG_APP_ID not set
@@ -898,7 +969,7 @@ async def instagram_callback(
         if not state:
             raise HTTPException(status_code=400, detail="Invalid OAuth state")
 
-        user_id = decode_oauth_state(state)
+        user_id = decode_oauth_state(state, expected_nonce=request.cookies.get("pg_ig_oauth_nonce") or "")
 
         try:
             user_object_id = ObjectId(user_id)
@@ -995,7 +1066,9 @@ async def instagram_callback(
 
 
 @router.post("/instagram/token")
+@limiter.limit("5/minute")
 async def save_instagram_token(
+    request: Request,
     data: InstagramTokenRequest,
     db=Depends(get_db),
     x_admin_key: str = Header(None),
@@ -1092,6 +1165,10 @@ async def save_instagram_token(
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Update failed: User not found after verification")
 
+    logger.warning(
+        "Admin-key Instagram token save: user_id=%s instagram_user_id=%s",
+        update_filter.get("_id"), ig_user_id,
+    )
     return {"status": "Instagram token saved", "instagram_user_id": ig_user_id, "instagram_username": ig_username}
 
 
@@ -1166,6 +1243,8 @@ async def google_callback(data: GoogleAuthRequest, db=Depends(get_db)):
 
         if not email:
             raise HTTPException(status_code=400, detail="No email in Google profile")
+        if idinfo.get("email_verified") is not True:
+            raise HTTPException(status_code=400, detail="Google email is not verified")
 
         user = await db.users.find_one({"email": email})
 
@@ -1190,10 +1269,25 @@ async def google_callback(data: GoogleAuthRequest, db=Depends(get_db)):
             result = await db.users.insert_one(user_doc)
             user = await db.users.find_one({"_id": result.inserted_id})
 
+        if not user.get("is_active", True) or user.get("deleted_at"):
+            raise HTTPException(status_code=403, detail="Account has been deactivated")
+
         if not user.get("email_verified", False):
+            # Claiming an unverified password account via Google must not
+            # keep the pending password: it may have been planted by
+            # someone else (pre-hijacking). Randomize it and mark the
+            # account as Google-managed.
             await db.users.update_one(
                 {"_id": user["_id"]},
-                {"$set": {"email_verified": True}, "$unset": {"unverified_expires_at": ""}},
+                {
+                    "$set": {
+                        "email_verified": True,
+                        "oauth_provider": "google",
+                        "hashed_password": hash_password(secrets.token_urlsafe(32)),
+                        "otp_hash": None,
+                    },
+                    "$unset": {"unverified_expires_at": ""},
+                },
             )
             user["email_verified"] = True
 
@@ -1251,7 +1345,7 @@ async def update_profile(
     if update:
         await db.users.update_one({"_id": user["_id"]}, {"$set": update})
 
-    updated = await db.users.find_one({"_id": user["_id"]})
+    updated = await db.users.find_one({"_id": user["_id"]}) or user
     return {
         "email": updated.get("email"),
         "first_name": updated.get("first_name", ""),

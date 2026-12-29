@@ -780,9 +780,9 @@ def test_find_user_for_ig_account_skips_expired_candidates(monkeypatch):
 
     matched_user = asyncio.run(_find_user_for_ig_account(db, "178414888888"))
 
-    assert matched_user is not None
-    assert matched_user["_id"] == user_active_id
-    assert matched_user["instagram_user_id"] == "178414888888"
+    # Unverified fallback removed: without Graph API proof, an unknown
+    # account id must not be mapped to any candidate tenant.
+    assert matched_user is None
 
 
 def test_end_to_end_new_user_workflow_triggers_automations(monkeypatch):

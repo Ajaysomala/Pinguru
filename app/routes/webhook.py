@@ -4,7 +4,7 @@ import hmac
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
@@ -167,7 +167,7 @@ def _validate_signature(signature_header: str | None, raw_body: bytes) -> None:
 
 
 def _safe_event_hash(payload: dict[str, Any]) -> str:
-    compact = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    compact = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(compact.encode("utf-8")).hexdigest()
 
 
@@ -178,19 +178,25 @@ def _event_key_for_messaging(ig_id: str, messaging: dict[str, Any]) -> str:
         message_obj.get("mid")
         or message_obj.get("id")
         or postback_obj.get("mid")
-        or str(messaging.get("timestamp") or "")
     )
     sender_id = (messaging.get("sender") or {}).get("id", "unknown")
+    if not mid:
+        # No native id: hash the whole payload so distinct messages from
+        # the same sender in the same second do not collide/dedupe.
+        mid = _safe_event_hash(messaging)
     return f"msg:{ig_id}:{sender_id}:{mid}"
 
 
 def _event_key_for_change(ig_id: str, change: dict[str, Any]) -> str:
     field = str(change.get("field") or "unknown")
     value = change.get("value") or {}
-    native_id = value.get("comment_id") or value.get("id") or value.get("media_id") or value.get("created_time")
+    native_id = value.get("comment_id") or value.get("id")
+    sender_id = ((value.get("from") or {}).get("id") if isinstance(value.get("from"), dict) else "") or "unknown"
     if native_id:
-        return f"chg:{ig_id}:{field}:{native_id}"
-    return f"chg:{ig_id}:{field}:{_safe_event_hash(value)}"
+        return f"chg:{ig_id}:{field}:{sender_id}:{native_id}"
+    # Mentions etc. without a comment id: media_id alone collides across
+    # senders, so hash the full value (includes sender).
+    return f"chg:{ig_id}:{field}:{sender_id}:{_safe_event_hash(value)}"
 
 
 def _normalize_comment_target_type(value: Any) -> str:
@@ -351,18 +357,62 @@ def _build_follow_not_followed_reminder(user: dict[str, Any]) -> str:
     )
 
 
-async def _mark_event_if_new(db, event_key: str, source: str) -> bool:
+async def _claim_event(db, event_key: str, source: str) -> bool:
+    """Atomically claim a webhook event for processing.
+
+    Returns True when the caller owns processing: either the event is new,
+    or a previous attempt marked it "failed" (so a Meta retry can reclaim
+    it instead of being deduped into oblivion). Returns False when the
+    event is already "processing" or "done" — including legacy records
+    written before the status field existed, which count as done.
+    """
+    now = datetime.now(timezone.utc)
     result = await db.webhook_events.update_one(
         {"_id": event_key},
         {
             "$setOnInsert": {
                 "source": source,
-                "received_at": datetime.now(timezone.utc),
+                "received_at": now,
+                "status": "processing",
+                "attempts": 1,
             }
         },
         upsert=True,
     )
-    return result.upserted_id is not None
+    if result.upserted_id is not None:
+        return True
+
+    # Event exists. Reclaim only if a previous attempt failed. The
+    # status filter makes this atomic: concurrent retries cannot both win.
+    reclaimed = await db.webhook_events.update_one(
+        {"_id": event_key, "status": "failed"},
+        {
+            "$set": {"status": "processing", "received_at": now},
+            "$inc": {"attempts": 1},
+        },
+    )
+    return bool(getattr(reclaimed, "matched_count", 0))
+
+
+async def _finish_event(db, event_key: str, *, success: bool) -> None:
+    """Mark a claimed event done, or failed so a Meta retry can reclaim it."""
+    try:
+        await db.webhook_events.update_one(
+            {"_id": event_key},
+            {
+                "$set": {
+                    "status": "done" if success else "failed",
+                    "finished_at": datetime.now(timezone.utc),
+                }
+            },
+        )
+    except Exception:
+        logger.exception("Failed to update webhook event status: %s", event_key)
+
+
+async def _mark_event_if_new(db, event_key: str, source: str) -> bool:
+    # Backwards-compatible alias: claiming is the new dedup primitive.
+    return await _claim_event(db, event_key, source)
 
 
 async def _ensure_monthly_dm_count_current(db, user: dict[str, Any]) -> dict[str, Any]:
@@ -401,6 +451,9 @@ async def _ensure_monthly_dm_count_current(db, user: dict[str, Any]) -> dict[str
     return user
 
 
+_unknown_ig_account_cache: dict[str, datetime] = {}
+
+
 async def _find_user_for_ig_account(db, ig_account_id: str) -> dict[str, Any] | None:
     # Step 1: Direct match in database
     user = await db.users.find_one(
@@ -434,6 +487,12 @@ async def _find_user_for_ig_account(db, ig_account_id: str) -> dict[str, Any] | 
             )
         return await _ensure_monthly_dm_count_current(db, user)
 
+    # Negative cache: unknown account ids must not trigger a candidate
+    # sweep (and Graph API calls) on every webhook delivery.
+    cached_until = _unknown_ig_account_cache.get(str(ig_account_id))
+    if cached_until and cached_until > datetime.now(timezone.utc):
+        return None
+
     # Step 2: Fetch candidate users who have an Instagram access token (newest users first)
     candidates = await db.users.find(
         {
@@ -443,10 +502,11 @@ async def _find_user_for_ig_account(db, ig_account_id: str) -> dict[str, Any] | 
                 {"instagram_account_ids": {"$exists": True, "$ne": []}},
             ],
         }
-    ).sort("created_at", -1).to_list(50)
+    ).sort("created_at", -1).to_list(10)
 
     if not candidates:
         logger.warning("No candidate users with Instagram tokens found for ig_account_id=%s", ig_account_id)
+        _unknown_ig_account_cache[str(ig_account_id)] = datetime.now(timezone.utc) + timedelta(minutes=10)
         return None
 
     # Step 3: Try active verification via Instagram Graph API
@@ -486,47 +546,16 @@ async def _find_user_for_ig_account(db, ig_account_id: str) -> dict[str, Any] | 
         except Exception:
             logger.exception("Error checking account ownership for candidate user %s", candidate.get("_id"))
 
-    # Step 4: Fallback to non-expired active candidate if Graph API verification was inconclusive
-    now = datetime.now(timezone.utc)
-    active_candidates = []
-    for c in candidates:
-        exp = c.get("ig_token_expires_at")
-        if exp is not None:
-            if getattr(exp, "tzinfo", None) is None:
-                exp = exp.replace(tzinfo=timezone.utc)
-            if exp <= now:
-                continue
-        active_candidates.append(c)
-
-    fallback_candidates = active_candidates if len(active_candidates) == 1 else (candidates if len(candidates) == 1 else [])
-    if len(fallback_candidates) == 1:
-        fallback_user = fallback_candidates[0]
-        old_id = str(fallback_user.get("instagram_user_id") or "")
-        await db.users.update_one(
-            {"_id": fallback_user["_id"]},
-            {
-                "$set": {"instagram_user_id": ig_account_id},
-                "$addToSet": {"instagram_account_ids": ig_account_id},
-            },
-        )
-        fallback_user["instagram_user_id"] = ig_account_id
-        fallback_user.setdefault("instagram_account_ids", []).append(ig_account_id)
-        logger.warning(
-            "Auto-mapped instagram_user_id from %s to webhook ig_account_id=%s for user_id=%s (candidates=%s, active=%s)",
-            old_id,
-            ig_account_id,
-            str(fallback_user.get("_id")),
-            len(candidates),
-            len(active_candidates),
-        )
-        return await _ensure_monthly_dm_count_current(db, fallback_user)
-
+    # No unverified fallback: mapping an unknown ig_account_id to the
+    # sole candidate without Graph API proof can hand one tenant's
+    # events (and DMs) to another tenant.
     logger.warning(
         "No user found for webhook ig_account_id=%s; connected_candidates=%s; active_candidates=%s",
         ig_account_id,
         len(candidates),
-        len(active_candidates),
+        0,
     )
+    _unknown_ig_account_cache[str(ig_account_id)] = datetime.now(timezone.utc) + timedelta(minutes=10)
     return None
 
 
@@ -676,7 +705,12 @@ async def _send_rule_reply(
             and str(contact.get("follow_gate_rule_id") or "") == rule_id_str
         )
 
-        if not is_awaiting_for_rule and not is_completed:
+        if is_awaiting_for_rule and not is_completed:
+            # Re-trigger while awaiting follow confirmation must NOT
+            # fall through to full reply delivery.
+            logger.info("Follow gate still awaiting for recipient %s; not delivering", recipient_id)
+            return False
+        if not is_completed:
             # Check if recipient already follows the business account
             is_already_following = False
             if contact and contact.get("is_following") is True:
@@ -776,7 +810,10 @@ async def _send_rule_reply(
             and str(contact.get("email_capture_rule_id") or "") == str(rule.get("_id"))
         )
 
-        if not has_email and not is_awaiting_email:
+        if is_awaiting_email and not has_email:
+            logger.info("Email capture still awaiting for recipient %s; not delivering", recipient_id)
+            return False
+        if not has_email:
             prompt_message = str(rule.get("email_capture_prompt") or "What's the best email address to send your link to? 📩").strip()
             prompt_message = _apply_plan_footer(prompt_message, user_plan)
             prompt_result = await InstagramService.send_dm(
@@ -836,7 +873,10 @@ async def _send_rule_reply(
             and str(contact.get("phone_capture_rule_id") or "") == str(rule.get("_id"))
         )
 
-        if not has_phone and not is_awaiting_phone:
+        if is_awaiting_phone and not has_phone:
+            logger.info("Phone capture still awaiting for recipient %s; not delivering", recipient_id)
+            return False
+        if not has_phone:
             prompt_message = str(rule.get("capture_phone_prompt") or "What's your WhatsApp or phone number so we can text you the details? 📱").strip()
             prompt_message = _apply_plan_footer(prompt_message, user_plan)
             prompt_result = await InstagramService.send_dm(
@@ -882,13 +922,16 @@ async def _send_rule_reply(
             return bool(prompt_result.get("success"))
 
     # Optional simulated human jitter delay
-    delay_secs = int(rule.get("reply_delay_seconds") or 0)
+    try:
+        delay_secs = int(rule.get("reply_delay_seconds") or 0)
+    except (TypeError, ValueError):
+        delay_secs = 0
     if delay_secs > 0:
         await asyncio.sleep(min(delay_secs, 15))
 
     # Format DM buttons if configured
     dm_buttons = None
-    if rule.get("dm_buttons"):
+    if rule.get("dm_buttons") and get_plan_limits(user_plan).get("interactive_dm_buttons"):
         dm_buttons = []
         for btn in rule.get("dm_buttons", []):
             b_type = str(btn.get("type") or "web_url").strip().lower()
@@ -1009,7 +1052,7 @@ async def _send_rule_reply(
 
     # Assign contact tags if configured on rule
     rule_tags = [str(t).strip().lower() for t in (rule.get("add_contact_tags") or []) if str(t).strip()]
-    if rule_tags:
+    if rule_tags and get_plan_limits(user_plan).get("contact_tags"):
         await db.contacts.update_one(
             {"user_id": str(user["_id"]), "ig_user_id": recipient_id},
             {"$addToSet": {"tags": {"$each": rule_tags}}},
@@ -1064,18 +1107,28 @@ async def _process_webhook_payload(db, body: dict[str, Any], raw_body: bytes) ->
     # If PinGuru scales past a few hundred DMs/day, this should graduate to a real queue
     # (e.g. a simple Mongo-backed job collection polled by a worker loop, or Redis+arq if budget allows).
     try:
-        entries = body.get("entry", [])
+        entries = body.get("entry", []) if isinstance(body, dict) else []
+        if not isinstance(entries, list):
+            entries = []
         logger.info(f"Webhook received: {len(raw_body)} bytes, {len(entries)} entries")
 
         processed_events = 0
         deduped_events = 0
 
         for entry in entries:
+            if not isinstance(entry, dict):
+                continue
             ig_id = entry.get("id")
             messaging_events = entry.get("messaging") or []
             change_events = entry.get("changes") or []
+            if not isinstance(messaging_events, list):
+                messaging_events = []
+            if not isinstance(change_events, list):
+                change_events = []
 
             for messaging in messaging_events:
+                if not isinstance(messaging, dict):
+                    continue
                 event_key = _event_key_for_messaging(ig_id, messaging)
                 if not await _mark_event_if_new(db, event_key, "messaging"):
                     deduped_events += 1
@@ -1089,7 +1142,11 @@ async def _process_webhook_payload(db, body: dict[str, Any], raw_body: bytes) ->
                 try:
                     await handle_messaging_event(db, str(recipient_id or ig_id), messaging)
                     processed_events += 1
+                    await _finish_event(db, event_key, success=True)
                 except Exception:
+                    # Mark failed (not done) so Meta's retry can reclaim
+                    # and reprocess this event instead of being deduped.
+                    await _finish_event(db, event_key, success=False)
                     logger.exception(
                         "Failed to process messaging event in webhook: sender_id=%s, recipient_id=%s",
                         sender_id,
@@ -1097,6 +1154,8 @@ async def _process_webhook_payload(db, body: dict[str, Any], raw_body: bytes) ->
                     )
 
             for change in change_events:
+                if not isinstance(change, dict):
+                    continue
                 event_key = _event_key_for_change(ig_id, change)
                 if not await _mark_event_if_new(db, event_key, "change"):
                     deduped_events += 1
@@ -1104,7 +1163,9 @@ async def _process_webhook_payload(db, body: dict[str, Any], raw_body: bytes) ->
                 try:
                     await handle_change_event(db, ig_id, change)
                     processed_events += 1
+                    await _finish_event(db, event_key, success=True)
                 except Exception:
+                    await _finish_event(db, event_key, success=False)
                     logger.exception("Failed to process change event in webhook: ig_id=%s", ig_id)
 
         return {"processed_events": processed_events, "deduped_events": deduped_events}
@@ -1119,7 +1180,13 @@ async def verify_webhook(
     hub_verify_token: str = Query(None, alias="hub.verify_token"),
     hub_challenge: str = Query(None, alias="hub.challenge"),
 ):
-    if hub_mode == "subscribe" and hub_verify_token == settings.META_WEBHOOK_VERIFY_TOKEN:
+    expected_token = settings.META_WEBHOOK_VERIFY_TOKEN or ""
+    if (
+        hub_mode == "subscribe"
+        and hub_verify_token
+        and expected_token
+        and hmac.compare_digest(hub_verify_token, expected_token)
+    ):
         logger.info("Webhook verified by Meta")
         return PlainTextResponse(hub_challenge)
     raise HTTPException(status_code=403, detail="Verification failed")
@@ -1132,17 +1199,29 @@ async def handle_webhook(
     db=Depends(get_db),
 ):
     raw_body = await request.body()
+    if len(raw_body or b"") > 1_000_000:
+        raise HTTPException(status_code=413, detail="Payload too large")
 
-    if settings.ENVIRONMENT.lower() == "production" and settings.DISABLE_WEBHOOK_SIGNATURE:
+    # Signature bypass is only ever allowed in development/test, never
+    # merely because ENVIRONMENT is some other non-production string.
+    signature_disabled = bool(settings.DISABLE_WEBHOOK_SIGNATURE) and settings.ENVIRONMENT.lower() in {
+        "development", "test",
+    }
+    if settings.DISABLE_WEBHOOK_SIGNATURE and not signature_disabled:
         raise HTTPException(status_code=503, detail="Webhook signature verification cannot be disabled in production")
 
-    if not settings.DISABLE_WEBHOOK_SIGNATURE:
+    if not signature_disabled:
         signature = request.headers.get("X-Hub-Signature-256")
         _validate_signature(signature, raw_body)
     else:
         logger.warning("Webhook signature verification disabled in development")
 
-    body = await request.json()
+    try:
+        body = json.loads(raw_body) if raw_body else {}
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
     database = db if db is not None else get_db()
     background_tasks.add_task(_process_webhook_payload, database, body, raw_body)
     return {"status": "ok"}
@@ -1232,11 +1311,12 @@ async def handle_messaging_event(db, ig_account_id: str, messaging: dict):
         or (message_obj.get("quick_reply") or {}).get("payload")
     )
 
-    if has_content:
-        await handle_dm_event(db, ig_account_id, messaging)
-
     if _is_story_reply(messaging):
+        # Exclusive: a story reply must not also fire DM keyword rules
+        # (duplicate DMs for one message).
         await handle_story_reply_event(db, ig_account_id, messaging)
+    elif has_content:
+        await handle_dm_event(db, ig_account_id, messaging)
 
 
 async def handle_change_event(db, ig_account_id: str, change: dict):
@@ -1266,7 +1346,7 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
         or postback_obj.get("title")
         or ""
     )
-    message_text = raw_text.strip().lower()
+    message_text = str(raw_text or "").strip().lower()
 
     if not sender_id or not message_text:
         return
@@ -1548,6 +1628,9 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
     logger.info(f"DM rules Mongo query: {json.dumps(dm_rules_query, default=str)}")
 
     rules = await db.automation_rules.find(dm_rules_query).to_list(100)
+    _rule_limit = get_plan_limits(user_plan).get("rules")
+    if _rule_limit is not None:
+        rules = rules[: int(_rule_limit)]
 
     logger.info(
         f"DM rules fetched: count={len(rules)}, sender_id={sender_id}, rule_ids={[str(rule.get('_id')) for rule in rules]}"
@@ -1654,7 +1737,7 @@ async def handle_story_mention_event(db, ig_account_id: str, value: dict):
 
 async def handle_story_reply_event(db, ig_account_id: str, messaging: dict):
     sender_id = (messaging.get("sender") or {}).get("id")
-    message_text = ((messaging.get("message") or {}).get("text") or "").lower()
+    message_text = str((messaging.get("message") or {}).get("text") or "").lower()
 
     if not sender_id:
         return
@@ -1761,6 +1844,9 @@ async def handle_comment_event(db, ig_account_id: str, value: dict):
             "trigger_type": {"$in": [TriggerType.COMMENT, TriggerType.POST_COMMENT, TriggerType.REEL_COMMENT]},
         }
     ).to_list(100)
+    _rule_limit = get_plan_limits(user_plan).get("rules")
+    if _rule_limit is not None:
+        rules = rules[: int(_rule_limit)]
 
     for rule in rules:
         if not _comment_rule_matches(rule, media_id, media_kind):
@@ -1786,6 +1872,11 @@ async def handle_comment_event(db, ig_account_id: str, value: dict):
 
             await db.automation_rules.update_one({"_id": rule["_id"]}, {"$inc": {"triggers_count": 1}})
 
+            # Enforce contact limit BEFORE enrichment upsert creates a
+            # new contact (previously the upsert bypassed the limit).
+            if not await _ensure_contact_create_allowed(db, user, commenter_id):
+                logger.warning("Contact limit reached; skipping comment automation for %s", commenter_id)
+                return
             # Enrich contact record with username/display_name directly from comment webhook payload
             if commenter_username or commenter_name:
                 contact_update = {}
@@ -1826,7 +1917,10 @@ async def handle_comment_event(db, ig_account_id: str, value: dict):
                         )
 
             # 2. Smart Anti-Spam Cooldown check for In-DM delivery
-            cooldown_hours = int(rule.get("comment_cooldown_hours") or 0)
+            try:
+                cooldown_hours = int(rule.get("comment_cooldown_hours") or 0)
+            except (TypeError, ValueError):
+                cooldown_hours = 0
             skip_dm_cooldown = False
             if cooldown_hours > 0 and media_id:
                 contact = await db.contacts.find_one({"user_id": str(user["_id"]), "ig_user_id": commenter_id})
@@ -1876,4 +1970,4 @@ async def handle_comment_event(db, ig_account_id: str, value: dict):
                         {"$set": {f"comment_dm_history.{media_key}": now}},
                         upsert=True,
                     )
-            break
+            break

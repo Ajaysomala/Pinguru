@@ -78,7 +78,9 @@ def _generate_admin_reset_otp() -> str:
 
 
 def _hash_admin_reset_otp(otp: str) -> str:
-    return hashlib.sha256(otp.encode("utf-8")).hexdigest()
+    return hmac.new(
+        settings.JWT_SECRET.encode("utf-8"), otp.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -153,9 +155,16 @@ def _to_admin_user(user: dict[str, Any]) -> dict[str, Any]:
         "instagramHandle": ig_username or None,
         "createdAt": _to_iso(user.get("created_at")) or datetime.now(timezone.utc).isoformat(),
         "lastSeenAt": _to_iso(user.get("last_seen_at")),
-        "dmCount30d": int(user.get("dm_count_this_month") or 0),
-        "spamScore": int(user.get("spam_score") or 0),
+        "dmCount30d": _safe_int(user.get("dm_count_this_month")),
+        "spamScore": _safe_int(user.get("spam_score")),
     }
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _user_selector(user_id: str) -> dict[str, Any]:
@@ -263,8 +272,11 @@ async def get_admin_user(
     admin_config = getattr(db, "admin_config", None)
     if admin_config is not None:
         doc = await admin_config.find_one({"_id": "admin_session"})
-        expected_sv = int((doc or {}).get("admin_session_version", 0) or 0)
-        token_sv = int(payload.get("sv") or 0)
+        expected_sv = _safe_int((doc or {}).get("admin_session_version", 0))
+        try:
+            token_sv = int(payload.get("sv") or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=401, detail="Invalid admin credentials")
         if token_sv != expected_sv:
             raise HTTPException(status_code=401, detail="Session expired")
 
@@ -283,6 +295,16 @@ async def admin_login(request: Request, data: AdminLoginRequest, response: Respo
     if not admin_email or not admin_password_hash:
         raise HTTPException(status_code=503, detail="Admin credentials are not configured")
 
+    # Per-account lockout (the IP rate limit alone is bypassable by
+    # rotating source IPs against this single high-value account).
+    admin_config = getattr(db, "admin_config", None)
+    lock_doc = None
+    if admin_config is not None:
+        lock_doc = await admin_config.find_one({"_id": "admin_login_lockout"})
+    locked_until = _as_utc((lock_doc or {}).get("locked_until"))
+    if locked_until and locked_until > datetime.now(timezone.utc):
+        raise HTTPException(status_code=429, detail="Too many login attempts. Try again later.")
+
     if email != admin_email:
         pwd_ctx.verify(password or "dummy", _DUMMY_ADMIN_HASH)
         raise HTTPException(status_code=401, detail="Invalid admin credentials")
@@ -294,13 +316,34 @@ async def admin_login(request: Request, data: AdminLoginRequest, response: Respo
         raise HTTPException(status_code=503, detail="Admin credentials are misconfigured")
 
     if not password_valid:
+        if admin_config is not None:
+            failures = _safe_int((lock_doc or {}).get("failures")) + 1
+            update = {"failures": failures}
+            if failures >= 5:
+                update["locked_until"] = datetime.now(timezone.utc) + timedelta(
+                    minutes=min(5 * 2 ** (failures - 5), 240)
+                )
+            await admin_config.update_one(
+                {"_id": "admin_login_lockout"}, {"$set": update}, upsert=True
+            )
+            try:
+                await _write_admin_audit(db, email, "Failed admin login", "admin account")
+            except Exception:
+                pass
         raise HTTPException(status_code=401, detail="Invalid admin credentials")
+
+    if admin_config is not None and lock_doc:
+        await admin_config.update_one(
+            {"_id": "admin_login_lockout"},
+            {"$set": {"failures": 0, "locked_until": None}},
+            upsert=True,
+        )
 
     admin_config = getattr(db, "admin_config", None)
     admin_sv = 0
     if admin_config is not None:
         doc = await admin_config.find_one({"_id": "admin_session"})
-        admin_sv = int((doc or {}).get("admin_session_version", 0) or 0)
+        admin_sv = _safe_int((doc or {}).get("admin_session_version", 0))
 
     token = _create_admin_token(email, session_version=admin_sv)
     # Set httpOnly cookie — XSS safe, no localStorage exposure
@@ -316,7 +359,9 @@ async def admin_login_alias(request: Request, data: AdminLoginRequest, response:
 
 @router.post("/logout")
 @router.post("/auth/logout")
-async def admin_logout_alias(response: Response, db=Depends(get_db)):
+async def admin_logout_alias(response: Response, admin=Depends(get_admin_user), db=Depends(get_db)):
+    # Must be authenticated: this bumps the global admin session version,
+    # so an unauthenticated caller could permanently DoS the admin.
     admin_config = getattr(db, "admin_config", None)
     if admin_config is not None:
         await admin_config.update_one(
@@ -353,6 +398,13 @@ async def admin_forgot_password_request(request: Request, data: AdminForgotPassw
             raise HTTPException(status_code=503, detail="Admin recovery email is not configured")
 
         if str(data.email).strip().lower() == admin_email:
+            admin_config_check = getattr(db, "admin_config", None)
+            existing = None
+            if admin_config_check is not None:
+                existing = await admin_config_check.find_one({"_id": "admin_password_reset"})
+            requested_at = _as_utc((existing or {}).get("requested_at"))
+            if requested_at and (datetime.now(timezone.utc) - requested_at).total_seconds() < 60:
+                return {"ok": True, "message": "If the account exists, a reset token has been generated."}
             otp = _generate_admin_reset_otp()
             otp_hash = _hash_admin_reset_otp(otp)
             admin_config = getattr(db, "admin_config", None)
@@ -363,6 +415,7 @@ async def admin_forgot_password_request(request: Request, data: AdminForgotPassw
                         "email": admin_email,
                         "otp_hash": otp_hash,
                         "expires_at": _as_utc(datetime.now(timezone.utc) + timedelta(minutes=10)),
+                        "requested_at": datetime.now(timezone.utc),
                         "attempts": 0,
                     }},
                     upsert=True,
@@ -384,15 +437,21 @@ async def admin_forgot_password_request(request: Request, data: AdminForgotPassw
 
 
 @router.post("/auth/forgot-password/reset")
-async def admin_forgot_password_reset(data: AdminResetPasswordRequest, db=Depends(get_db)):
+@limiter.limit("5/minute")
+async def admin_forgot_password_reset(request: Request, data: AdminResetPasswordRequest, db=Depends(get_db)):
     try:
         admin_email = settings.ADMIN_EMAIL.strip().lower()
         if not admin_email:
             raise HTTPException(status_code=503, detail="Admin credentials are not configured")
 
         new_password = data.new_password or ""
-        if len(new_password) < 8:
-            raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+        if len(new_password) < 8 or len(new_password) > 128:
+            raise HTTPException(status_code=400, detail="Password must be between 8 and 128 characters")
+        if not any(ch.isupper() for ch in new_password) or not any(ch.isdigit() for ch in new_password):
+            raise HTTPException(
+                status_code=400,
+                detail="Password must contain at least one uppercase letter and one digit",
+            )
 
         request_email = data.email.strip().lower()
         if request_email != admin_email:
@@ -414,17 +473,18 @@ async def admin_forgot_password_reset(data: AdminResetPasswordRequest, db=Depend
             await admin_config.delete_one({"_id": "admin_password_reset"})
             raise HTTPException(status_code=400, detail="Invalid or expired code")
 
-        attempts = int(reset_doc.get("attempts") or 0)
-        if attempts >= 5:
+        # Atomically consume an attempt before comparing so parallel
+        # guesses cannot bypass the 5-attempt cap.
+        consumed = await admin_config.update_one(
+            {"_id": "admin_password_reset", "attempts": {"$lt": 5}},
+            {"$inc": {"attempts": 1}},
+        )
+        if not getattr(consumed, "matched_count", 0):
             await admin_config.delete_one({"_id": "admin_password_reset"})
             raise HTTPException(status_code=429, detail="Too many reset attempts")
 
         stored_hash = str(reset_doc.get("otp_hash") or "")
         if not stored_hash or not hmac.compare_digest(_hash_admin_reset_otp(otp), stored_hash):
-            await admin_config.update_one(
-                {"_id": "admin_password_reset"},
-                {"$inc": {"attempts": 1}},
-            )
             raise HTTPException(status_code=400, detail="Invalid or expired code")
 
         new_password_hash = pwd_ctx.hash(new_password)
@@ -449,7 +509,14 @@ async def admin_forgot_password_reset(data: AdminResetPasswordRequest, db=Depend
 
 
 @router.get("/users")
-async def admin_users(admin=Depends(get_admin_user), db=Depends(get_db)):
+async def admin_users(
+    admin=Depends(get_admin_user),
+    db=Depends(get_db),
+    page: int = 1,
+    limit: int = 500,
+):
+    page = max(1, min(page, 10000))
+    limit = max(1, min(limit, 1000))
     raw_users = await db.users.find({}, {
         "email": 1,
         "first_name": 1,
@@ -464,7 +531,7 @@ async def admin_users(admin=Depends(get_admin_user), db=Depends(get_db)):
         "dm_count_this_month": 1,
         "spam_score": 1,
         "deleted_at": 1,
-    }).to_list(100000)
+    }).sort("created_at", -1).skip((page - 1) * limit).limit(limit).to_list(limit)
     return [_to_admin_user(user) for user in raw_users]
 
 
@@ -617,7 +684,7 @@ async def admin_user_timeline(user_id: str, admin=Depends(get_admin_user), db=De
 async def admin_suspend_user(user_id: str, payload: AdminActionPayload, admin=Depends(get_admin_user), db=Depends(get_db)):
     reason = (payload.reason or "Suspended by admin").strip()
     selector = _user_selector(user_id)
-    await db.users.update_one(
+    result = await db.users.update_one(
         selector,
         {
             "$set": {
@@ -628,6 +695,8 @@ async def admin_suspend_user(user_id: str, payload: AdminActionPayload, admin=De
             }
         },
     )
+    if not getattr(result, "matched_count", 0):
+        raise HTTPException(status_code=404, detail="User not found")
     await _write_admin_audit(db, admin["email"], "Suspended account", user_id)
     return {"ok": True}
 
@@ -635,13 +704,20 @@ async def admin_suspend_user(user_id: str, payload: AdminActionPayload, admin=De
 @router.post("/users/{user_id}/unsuspend")
 async def admin_unsuspend_user(user_id: str, admin=Depends(get_admin_user), db=Depends(get_db)):
     selector = _user_selector(user_id)
-    await db.users.update_one(
+    existing = await db.users.find_one(selector)
+    if not existing:
+        raise HTTPException(status_code=404, detail="User not found")
+    if existing.get("deleted_at"):
+        raise HTTPException(status_code=400, detail="Deleted accounts cannot be unsuspended")
+    result = await db.users.update_one(
         selector,
         {
             "$set": {"is_active": True, "admin_status": "active"},
             "$unset": {"suspended_reason": "", "suspended_at": ""},
         },
     )
+    if not getattr(result, "matched_count", 0):
+        raise HTTPException(status_code=404, detail="User not found")
     await _write_admin_audit(db, admin["email"], "Unsuspended account", user_id)
     return {"ok": True}
 
@@ -650,7 +726,7 @@ async def admin_unsuspend_user(user_id: str, admin=Depends(get_admin_user), db=D
 async def admin_flag_user(user_id: str, payload: AdminActionPayload, admin=Depends(get_admin_user), db=Depends(get_db)):
     note = (payload.note or "Flagged by admin").strip()
     selector = _user_selector(user_id)
-    await db.users.update_one(
+    result = await db.users.update_one(
         selector,
         {
             "$set": {
@@ -660,6 +736,8 @@ async def admin_flag_user(user_id: str, payload: AdminActionPayload, admin=Depen
             }
         },
     )
+    if not getattr(result, "matched_count", 0):
+        raise HTTPException(status_code=404, detail="User not found")
     await _write_admin_audit(db, admin["email"], "Flagged account", user_id)
     return {"ok": True}
 
@@ -667,7 +745,7 @@ async def admin_flag_user(user_id: str, payload: AdminActionPayload, admin=Depen
 @router.post("/users/{user_id}/instagram/reset")
 async def admin_reset_instagram(user_id: str, admin=Depends(get_admin_user), db=Depends(get_db)):
     selector = _user_selector(user_id)
-    await db.users.update_one(
+    result = await db.users.update_one(
         selector,
         {
             "$set": {
@@ -678,6 +756,8 @@ async def admin_reset_instagram(user_id: str, admin=Depends(get_admin_user), db=
             }
         },
     )
+    if not getattr(result, "matched_count", 0):
+        raise HTTPException(status_code=404, detail="User not found")
     await _write_admin_audit(db, admin["email"], "Reset Instagram connection", user_id)
     return {"ok": True}
 
@@ -685,16 +765,31 @@ async def admin_reset_instagram(user_id: str, admin=Depends(get_admin_user), db=
 @router.delete("/users/{user_id}")
 async def admin_delete_user(user_id: str, admin=Depends(get_admin_user), db=Depends(get_db)):
     selector = _user_selector(user_id)
-    await db.users.update_one(
+    existing = await db.users.find_one(selector)
+    if not existing:
+        raise HTTPException(status_code=404, detail="User not found")
+    result = await db.users.update_one(
         selector,
         {
             "$set": {
                 "deleted_at": datetime.now(timezone.utc),
                 "admin_status": "deleted",
                 "is_active": False,
-            }
+                # Scrub credentials/tokens and revoke sessions so a
+                # deleted account cannot keep acting or be revived
+                # with its old token/password intact.
+                "instagram_access_token": None,
+                "instagram_user_id": None,
+                "instagram_account_ids": [],
+                "ig_token_expires_at": None,
+                "password_reset_token_used": True,
+                "session_version": _safe_int(existing.get("session_version")) + 1,
+            },
+            "$unset": {"password_reset_token_hash": ""},
         },
     )
+    if not getattr(result, "matched_count", 0):
+        raise HTTPException(status_code=404, detail="User not found")
     await _write_admin_audit(db, admin["email"], "Deleted account", user_id)
     return {"ok": True}
 
@@ -724,7 +819,7 @@ async def refresh_instagram_tokens(admin=Depends(get_admin_user), db=Depends(get
         {"_id": 1, "instagram_access_token": 1, "instagram_user_id": 1, "ig_token_expires_at": 1},
     )
 
-    users = await cursor.to_list(10000)
+    users = await cursor.limit(1000).to_list(1000)
     logger.info("Token refresh job: %d users need refresh", len(users))
 
     refreshed = 0

@@ -38,7 +38,8 @@ async def refresh_expiring_tokens(db: Any, days_ahead: int = 10) -> dict[str, in
     # Query tokens expiring before threshold (supporting both datetime and ISO string fields)
     query = {
         "instagram_access_token": {"$exists": True, "$nin": [None, ""]},
-        "ig_connection_status": {"$ne": "needs_reauth"},
+        # needs_reauth requires the user; expired tokens cannot be refreshed.
+        "ig_connection_status": {"$nin": ["needs_reauth", "expired"]},
         "$or": [
             {"ig_token_expires_at": {"$lte": threshold}},
             {"ig_token_expires_at": {"$lte": threshold.isoformat()}},
@@ -65,6 +66,11 @@ async def refresh_expiring_tokens(db: Any, days_ahead: int = 10) -> dict[str, in
             skipped_count += 1
             continue
 
+        next_retry = _parse_datetime(user.get("ig_refresh_next_retry_at"))
+        if next_retry is not None and next_retry > now:
+            skipped_count += 1
+            continue
+
         raw_expires = user.get("ig_token_expires_at")
         user_expires_at = _parse_datetime(raw_expires)
         is_already_expired = user_expires_at is not None and user_expires_at <= now
@@ -77,17 +83,24 @@ async def refresh_expiring_tokens(db: Any, days_ahead: int = 10) -> dict[str, in
                 new_expires_at = now + timedelta(seconds=expires_in)
                 encrypted_new = InstagramService.encrypt_access_token(new_token)
 
-                await db.users.update_one(
-                    {"_id": user_id},
+                # Guard on the old token value: if the user reconnected a
+                # fresh token mid-sweep, do not overwrite it.
+                update_res = await db.users.update_one(
+                    {"_id": user_id, "instagram_access_token": encrypted_token},
                     {
                         "$set": {
                             "instagram_access_token": encrypted_new,
                             "ig_token_expires_at": new_expires_at,
                             "ig_last_refreshed_at": now,
                             "ig_connection_status": "active",
+                            "ig_refresh_failures": 0,
+                            "ig_refresh_next_retry_at": None,
                         }
                     },
                 )
+                if not getattr(update_res, "matched_count", 1):
+                    skipped_count += 1
+                    continue
                 refreshed_count += 1
                 logger.info("Refreshed Instagram token for user %s (valid until %s)", user_id, new_expires_at)
             else:
@@ -101,12 +114,40 @@ async def refresh_expiring_tokens(db: Any, days_ahead: int = 10) -> dict[str, in
                     error_msg,
                 )
 
-                # Set status to expired if past expiration date, or needs_reauth on OAuth error
-                new_status = "expired" if is_already_expired else "needs_reauth"
-                await db.users.update_one(
-                    {"_id": user_id},
-                    {"$set": {"ig_connection_status": new_status}},
+                # Classify: only genuine OAuth/token errors kill the
+                # connection. Network errors, Meta 429/5xx and other
+                # transient failures must NOT mark needs_reauth (that
+                # state is excluded from future sweeps, so a blip would
+                # silently kill automations forever). Transient failures
+                # back off exponentially and retry on a later sweep.
+                error_text = str(res.get("error") or "")
+                is_permanent = (
+                    error_code in (190, 102)
+                    or error_obj.get("type") == "OAuthException"
+                    or "Invalid or corrupted access token" in error_text
                 )
+                if is_permanent:
+                    new_status = "expired" if is_already_expired else "needs_reauth"
+                    await db.users.update_one(
+                        {"_id": user_id, "instagram_access_token": encrypted_token},
+                        {"$set": {"ig_connection_status": new_status}},
+                    )
+                else:
+                    failures = int(user.get("ig_refresh_failures") or 0) + 1
+                    backoff_hours = min(2 ** failures, 24)
+                    await db.users.update_one(
+                        {"_id": user_id, "instagram_access_token": encrypted_token},
+                        {
+                            "$set": {
+                                "ig_refresh_failures": failures,
+                                "ig_refresh_next_retry_at": now + timedelta(hours=backoff_hours),
+                            }
+                        },
+                    )
+                    logger.warning(
+                        "Transient token refresh failure for user %s (attempt %d); retrying in %dh",
+                        user_id, failures, backoff_hours,
+                    )
                 failed_count += 1
         except Exception:
             logger.exception("Unexpected error while refreshing Instagram token for user %s", user_id)

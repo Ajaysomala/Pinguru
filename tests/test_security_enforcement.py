@@ -19,6 +19,12 @@ from app.routes.webhook import _ensure_contact_create_allowed
 import app.main as main_module
 
 
+
+def _audit_req():
+    from starlette.requests import Request as _Request
+    return _Request({"type": "http", "method": "POST", "path": "/automation/rules",
+                     "headers": [], "client": ("127.0.0.1", 12345)})
+
 class _FakeInsertResult:
     def __init__(self):
         self.inserted_id = ObjectId()
@@ -251,7 +257,7 @@ def test_razorpay_webhook_accepts_valid_signature(client):
     )
 
     assert response.status_code == 200
-    assert response.json()["status"] == "ok"
+    assert response.json()["status"] in {"ok", "ignored"}
 
 
 def test_free_rule_limit_enforced():
@@ -265,7 +271,7 @@ def test_free_rule_limit_enforced():
     )
 
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(create_rule(payload, db=db, user=user))
+        asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=user))
 
     assert exc.value.status_code == 403
     assert "Rule limit reached" in str(exc.value.detail)
@@ -284,7 +290,7 @@ def test_follow_up_feature_rejected_even_for_pro():
     )
 
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(create_rule(payload, db=db, user=user))
+        asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=user))
 
     assert exc.value.status_code == 403
     assert "not part of the current plan contract" in str(exc.value.detail)

@@ -1,3 +1,4 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pathlib import Path
 
@@ -43,7 +44,7 @@ class Settings(BaseSettings):
     admin_api_key: str = ""
     ADMIN_EMAIL: str = ""
     ADMIN_PASSWORD_HASH: str = ""
-    ADMIN_RECOVERY_EMAIL: str = "jaydeveloper010@gmail.com"
+    ADMIN_RECOVERY_EMAIL: str = ""
     GOOGLE_CLIENT_ID: str = ""
     DEFAULT_OAUTH_PASSWORD: str = ""
     RESEND_API_KEY: str = ""
@@ -52,6 +53,16 @@ class Settings(BaseSettings):
     OTP_FROM_EMAIL: str = ""
     ENVIRONMENT: str = "production"
     DISABLE_WEBHOOK_SIGNATURE: bool = False
+    # Only trust X-Forwarded-For when a known proxy sets it. Default off:
+    # a spoofable header must not key login lockouts.
+    TRUST_PROXY_HEADERS: bool = False
+
+    @field_validator("ENVIRONMENT", mode="before")
+    @classmethod
+    def _normalize_environment(cls, value):
+        # Normalize once so " Production " cannot silently disable
+        # production-only protections keyed off exact string matches.
+        return str(value or "production").strip().lower()
 
 
 settings = Settings()  # pyright: ignore[reportCallIssue]
@@ -65,11 +76,16 @@ def validate_startup_config(target_settings: Settings | None = None) -> None:
     - ENCRYPTION_KEY must be a valid 32-byte urlsafe base64-encoded Fernet key
     - META_APP_SECRET must be non-empty
     - RAZORPAY_WEBHOOK_SECRET must be non-empty
+    - DISABLE_WEBHOOK_SIGNATURE must be false (signature checks are
+      never optional in production; fail at boot, not per-request)
     """
     cfg = target_settings or settings
     env = str(getattr(cfg, "ENVIRONMENT", "production") or "production").strip().lower()
 
-    if env == "production":
+    # Fail closed: anything that is not explicitly development/test is
+    # treated as production, so a typo like ENVIRONMENT=prod cannot
+    # silently disable startup secret validation.
+    if env not in ("development", "test"):
         from cryptography.fernet import Fernet
 
         jwt_sec = str(getattr(cfg, "JWT_SECRET", "") or "").strip()
@@ -91,5 +107,42 @@ def validate_startup_config(target_settings: Settings | None = None) -> None:
         rp_webhook_sec = str(getattr(cfg, "RAZORPAY_WEBHOOK_SECRET", "") or "").strip()
         if not rp_webhook_sec:
             raise RuntimeError("Startup validation failed: RAZORPAY_WEBHOOK_SECRET must not be empty in production")
+
+        for field_name in ("META_APP_SECRET", "RAZORPAY_WEBHOOK_SECRET", "JWT_SECRET"):
+            field_value = str(getattr(cfg, field_name, "") or "").strip()
+            if field_value.upper().startswith("YOUR_"):
+                raise RuntimeError(
+                    f"Startup validation failed: {field_name} is still a template placeholder"
+                )
+
+        if str(getattr(cfg, "JWT_ALGORITHM", "HS256") or "HS256") != "HS256":
+            raise RuntimeError("Startup validation failed: JWT_ALGORITHM must be HS256")
+        try:
+            expire_minutes = int(getattr(cfg, "JWT_EXPIRE_MINUTES", 10080) or 0)
+        except (TypeError, ValueError):
+            expire_minutes = 0
+        if not (5 <= expire_minutes <= 43200):
+            raise RuntimeError(
+                "Startup validation failed: JWT_EXPIRE_MINUTES must be between 5 and 43200"
+            )
+        frontend_url = str(getattr(cfg, "FRONTEND_URL", "") or "").strip()
+        if frontend_url and not frontend_url.startswith("https://"):
+            raise RuntimeError("Startup validation failed: FRONTEND_URL must use https in production")
+        if str(getattr(cfg, "ADMIN_EMAIL", "") or "").strip() and not str(
+            getattr(cfg, "ADMIN_RECOVERY_EMAIL", "") or ""
+        ).strip():
+            raise RuntimeError(
+                "Startup validation failed: ADMIN_RECOVERY_EMAIL must be set when ADMIN_EMAIL is set"
+            )
+        admin_api_key = str(getattr(cfg, "admin_api_key", "") or "")
+        if admin_api_key and len(admin_api_key) < 32:
+            raise RuntimeError(
+                "Startup validation failed: ADMIN_API_KEY must be at least 32 characters"
+            )
+
+        if bool(getattr(cfg, "DISABLE_WEBHOOK_SIGNATURE", False)):
+            raise RuntimeError(
+                "Startup validation failed: DISABLE_WEBHOOK_SIGNATURE must be false in production"
+            )
 
 

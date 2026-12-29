@@ -219,6 +219,7 @@ def test_google_signup_uses_unique_token_and_blocks_password_login(test_setup):
 
     mock_id_info = {
         "email": test_email,
+        "email_verified": True,
         "given_name": "Google",
         "family_name": "User",
         "name": "Google User",
@@ -245,8 +246,10 @@ def test_google_signup_uses_unique_token_and_blocks_password_login(test_setup):
         "/auth/login",
         json={"email": test_email, "password": "AnyPassword123!"},
     )
-    assert login_resp.status_code == 400
-    assert "Google Sign-In" in login_resp.json().get("detail", "")
+    # Password is verified before provider state is revealed, so a wrong
+    # password is indistinguishable from any other invalid login.
+    assert login_resp.status_code == 401
+    assert login_resp.json().get("detail") == "Invalid credentials"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -299,7 +302,10 @@ def test_register_resends_otp_for_unverified_account(test_setup):
         assert user2 is not None
         assert user2.get("otp_hash") != first_otp_hash
         assert user2.get("unverified_expires_at") is not None
-        assert verify_password("NewPassword456!", user2["hashed_password"])
+        # Re-register must NOT overwrite the pending password
+        # (pre-hijacking): original password still valid, new one is not.
+        assert verify_password("Password123!", user2["hashed_password"])
+        assert not verify_password("NewPassword456!", user2["hashed_password"])
 
 
 def test_verify_email_unsets_unverified_expires_at(test_setup):
@@ -779,6 +785,7 @@ def test_forgot_password_never_returns_reset_token_or_url(test_setup, monkeypatc
     )
 
     monkeypatch.setattr(settings, "ADMIN_EMAIL", admin_email)
+    monkeypatch.setattr(settings, "ADMIN_RECOVERY_EMAIL", "recovery@example.com")
     monkeypatch.setattr("app.routes.auth.send_password_reset_email", AsyncMock(return_value=True))
 
     # Test in development: tokens logged to console, but NEVER in response
@@ -1243,7 +1250,9 @@ def test_generic_404_and_dummy_bcrypt_verify(test_setup):
         assert mock_verify.called, "Dummy bcrypt verify was not invoked for unknown email on /auth/login!"
 
 
-def test_lockout_keyed_on_email_and_ip(test_setup):
+def test_lockout_keyed_on_email_and_ip(test_setup, monkeypatch):
+    # XFF is only trusted behind a known proxy; enable that mode here.
+    monkeypatch.setattr(settings, "TRUST_PROXY_HEADERS", True)
     """Lockout must be keyed on (email + IP) so an attacker cannot DoS a user on another IP."""
     client, mock_db = test_setup
     email = f"lockout_{secrets.token_hex(4)}@example.com"
