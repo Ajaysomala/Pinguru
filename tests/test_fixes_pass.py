@@ -475,6 +475,9 @@ def test_dev_simulator_endpoints_with_sample_payloads(monkeypatch):
     monkeypatch.setattr(main_module, "connect_db", _noop)
     monkeypatch.setattr(main_module, "disconnect_db", _noop)
     monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    # Dev simulator now requires sandbox mode (development + SANDBOX_MODE).
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True)
+    monkeypatch.setattr(settings, "DB_NAME", "pinguru_test")
 
     main_module.app.dependency_overrides[get_db] = lambda: mock_db
 

@@ -150,6 +150,13 @@ class UserInDB(BaseModel):
     dm_count_reset_at: Optional[datetime] = None
     dm_limit: Optional[int] = None
     razorpay_subscription_id: Optional[str] = None
+    pending_razorpay_subscription_id: Optional[str] = None
+    subscription_status: Optional[str] = None
+    subscription_current_end: Optional[datetime] = None
+    # Sandbox test accounts (*@test1234.com). Only ever created/usable
+    # when ENVIRONMENT is development/staging/test AND SANDBOX_MODE=true;
+    # production refuses to boot with sandbox enabled.
+    is_test_account: bool = False
     pending_plan: Optional[str] = None
     billing_cycle: Optional[str] = None
     pending_plan_billing_cycle: Optional[str] = None

@@ -21,8 +21,15 @@ from google.oauth2 import id_token
 from passlib.context import CryptContext
 from pydantic import BaseModel, EmailStr, field_validator
 
-from app.config import settings
+from app.config import sandbox_active, settings
 from app.database import get_db
+from app.services.sandbox import (
+    TEST_OTP,
+    audit_sandbox,
+    is_test_email,
+    provision_test_user,
+    seed_demo_data,
+)
 from app.models.models import PLAN_LIMITS, PlanType, UserCreate, get_plan_type
 from app.security import limiter
 from app.services.email import send_otp_email, send_password_reset_email
@@ -117,7 +124,7 @@ def _session_version(user_doc: dict[str, Any]) -> int:
 
 
 def _shared_cookie_domain() -> str | None:
-    if settings.ENVIRONMENT.lower() != "production":
+    if settings.ENVIRONMENT.lower() not in {"production", "staging"}:
         return None
     frontend_url = (settings.FRONTEND_URL or "").strip()
     if not frontend_url:
@@ -219,7 +226,7 @@ def _set_auth_cookie(response: Response, token: str) -> None:
         key="pg_token",
         value=token,
         httponly=True,
-        secure=settings.ENVIRONMENT.lower() == "production",
+        secure=settings.ENVIRONMENT.lower() in {"production", "staging"},
         samesite="lax",
         max_age=settings.JWT_EXPIRE_MINUTES * 60,
         path="/",
@@ -229,7 +236,7 @@ def _set_auth_cookie(response: Response, token: str) -> None:
         key="pg_csrf",
         value=csrf_token,
         httponly=False,
-        secure=settings.ENVIRONMENT.lower() == "production",
+        secure=settings.ENVIRONMENT.lower() in {"production", "staging"},
         samesite="lax",
         max_age=settings.JWT_EXPIRE_MINUTES * 60,
         path="/",
@@ -441,6 +448,11 @@ async def get_current_user(request: Request, db=Depends(get_db)):
 
         if not user:
             raise HTTPException(status_code=401, detail="User not found")
+        if user.get("is_test_account") and not sandbox_active():
+            # Test accounts must never be usable outside sandbox mode,
+            # even if a staging database is pointed at production or a
+            # token was minted before sandbox was turned off.
+            raise HTTPException(status_code=401, detail="Invalid credentials")
         if not user.get("is_active", True) or user.get("deleted_at"):
             raise HTTPException(status_code=401, detail="Account has been deactivated")
         try:
@@ -456,12 +468,53 @@ async def get_current_user(request: Request, db=Depends(get_db)):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
 
+async def sandbox_test_login_response(db, email: str, client_ip: str) -> Response:
+    """Provision a sandbox test account and return a session response.
+
+    Callers must already have verified sandbox_active() and the test OTP.
+    Demo data is seeded on every login (idempotent) so the account is
+    immediately usable for rule/DM testing.
+    """
+    user = await provision_test_user(db, email)
+    seeded = await seed_demo_data(db, user)
+    await _clear_login_lockout(db, email, client_ip, user=user)
+    await audit_sandbox(
+        db, "test_login", email=email, user_id=user["_id"], ip=client_ip,
+        meta={"plan": get_plan_type(user.get("plan", PlanType.Free)).value, "seeded": seeded},
+    )
+    token = create_jwt(str(user["_id"]), _session_version(user))
+    response = Response(
+        json.dumps({
+            "message": "Sandbox test login",
+            "plan": get_plan_type(user.get("plan", PlanType.Free)).name,
+            "instagram_connected": bool(user.get("instagram_user_id")),
+            "is_test_account": True,
+            "sandbox": True,
+        }),
+        media_type="application/json",
+    )
+    _set_auth_cookie(response, token)
+    return response
+
+
 # ── Register ──────────────────────────────────────────────────────────────────
 
 @router.post("/register")
 @limiter.limit("5/minute")
 async def register(request: Request, data: UserCreate, db=Depends(get_db)):
     email = str(data.email).strip().lower()
+    if is_test_email(email):
+        # Sandbox test emails never go through real registration/OTP
+        # email. In sandbox, point the frontend at the fixed test OTP;
+        # outside sandbox, refuse like any unusable registration.
+        if not sandbox_active():
+            raise HTTPException(status_code=400, detail="Unable to create account. Please try again.")
+        return {
+            "message": "Sandbox test account. Enter the sandbox OTP to continue.",
+            "email": email,
+            "otp_expires_in_seconds": 300,
+            "sandbox": True,
+        }
     existing = await db.users.find_one({"email": email})
 
     if existing:
@@ -579,6 +632,20 @@ async def verify_email(request: Request, data: OTPVerifyRequest, db=Depends(get_
     email = str(data.email).strip().lower()
     otp = data.otp.strip()
 
+    if is_test_email(email):
+        # Fixed sandbox OTP for *@test1234.com, sandbox mode only.
+        # Rate-limited by the route limiter + login lockout; audited.
+        client_ip = _client_ip(request)
+        if not sandbox_active():
+            raise HTTPException(status_code=400, detail="Invalid request")
+        if await _is_login_locked_for_email_ip(db, email, client_ip):
+            raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
+        if not hmac.compare_digest(otp, TEST_OTP):
+            await _record_failed_login_attempt(db, email, client_ip)
+            await audit_sandbox(db, "test_login_failed", email=email, ip=client_ip, success=False)
+            raise HTTPException(status_code=400, detail="Invalid verification code")
+        return await sandbox_test_login_response(db, email, client_ip)
+
     user = await db.users.find_one({"email": email})
     if not user:
         pwd_ctx.verify("dummy_password", _DUMMY_HASH)
@@ -645,6 +712,11 @@ async def verify_email(request: Request, data: OTPVerifyRequest, db=Depends(get_
 @limiter.limit("20/minute")
 async def resend_otp(request: Request, data: OTPResendRequest, db=Depends(get_db)):
     email = str(data.email).strip().lower()
+    if is_test_email(email):
+        if not sandbox_active():
+            raise HTTPException(status_code=404, detail="Invalid request")
+        # No email is ever sent to test addresses; the OTP is fixed.
+        return {"message": "Sandbox test account. Use the sandbox OTP.", "otp_expires_in_seconds": 300, "sandbox": True}
     user = await db.users.find_one({"email": email})
 
     if not user:
@@ -693,6 +765,10 @@ async def resend_otp(request: Request, data: OTPResendRequest, db=Depends(get_db
 @limiter.limit("5/minute")
 async def forgot_password_request(request: Request, data: ForgotPasswordRequest, db=Depends(get_db)):
     email = str(data.email).strip().lower()
+    if is_test_email(email):
+        # Test accounts have no password to reset; generic response,
+        # no token, no email — in every environment.
+        return {"message": "If an account exists, a password reset link has been sent."}
     user = await db.users.find_one({"email": email})
 
     response: dict[str, Any] = {"message": "If an account exists, a password reset link has been sent."}
@@ -799,6 +875,12 @@ async def login(request: Request, data: UserLoginRequest, db=Depends(get_db)):
     email = str(data.email).strip().lower()
     client_ip = _client_ip(request)
 
+    if is_test_email(email):
+        # Test accounts authenticate only via the sandbox OTP path,
+        # never via password — in any environment.
+        pwd_ctx.verify(data.password or "dummy", _DUMMY_HASH)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
     user = await db.users.find_one({"email": email})
 
     # Key lockout on (email + IP)
@@ -888,6 +970,8 @@ async def me(request: Request, user=Depends(get_current_user), db: Any = Depends
         "ig_account_type": user.get("ig_account_type"),
         "ig_followers_count": user.get("ig_followers_count"),
         "webhook_subscribed": user.get("webhook_subscribed", False),
+        "is_test_account": bool(user.get("is_test_account", False)),
+        "sandbox": sandbox_active(),
     }
 
 
@@ -926,7 +1010,7 @@ async def instagram_initiate(response: Response, user=Depends(get_current_user))
         key="pg_ig_oauth_nonce",
         value=nonce,
         httponly=True,
-        secure=settings.ENVIRONMENT.lower() == "production",
+        secure=settings.ENVIRONMENT.lower() in {"production", "staging"},
         samesite="lax",
         max_age=600,
         path="/auth/instagram",
@@ -1245,6 +1329,10 @@ async def google_callback(data: GoogleAuthRequest, db=Depends(get_db)):
             raise HTTPException(status_code=400, detail="No email in Google profile")
         if idinfo.get("email_verified") is not True:
             raise HTTPException(status_code=400, detail="Google email is not verified")
+        if is_test_email(email):
+            # Sandbox test accounts must never be created or claimed
+            # through Google sign-in.
+            raise HTTPException(status_code=400, detail="Google authentication failed.")
 
         user = await db.users.find_one({"email": email})
 
