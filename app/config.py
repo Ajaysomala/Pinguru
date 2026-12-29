@@ -53,6 +53,14 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "production"
     DISABLE_WEBHOOK_SIGNATURE: bool = False
 
+    # WhatsApp handoff (optional). When the access token / phone number ID
+    # are unset, WhatsApp features degrade gracefully to wa.me deep links.
+    # These must never become required at startup.
+    WHATSAPP_ACCESS_TOKEN: str = ""
+    WHATSAPP_PHONE_NUMBER_ID: str = ""
+    WHATSAPP_WEBHOOK_VERIFY_TOKEN: str = ""
+    WHATSAPP_API_VERSION: str = "v22.0"
+
 
 settings = Settings()  # pyright: ignore[reportCallIssue]
 

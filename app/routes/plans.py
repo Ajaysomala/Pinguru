@@ -26,6 +26,7 @@ PLAN_FEATURES = {
         "Ask-to-follow before DM delivery",
         "Interactive DM buttons (up to 3)",
         "In-DM Phone & Email lead capture",
+        "WhatsApp handoff for captured leads",
         "Contact tagging & segmentation",
         "Priority email support",
     ],
@@ -39,8 +40,9 @@ PLAN_FEATURES = {
         "Ask-to-follow before DM delivery",
         "Interactive DM buttons (up to 3)",
         "In-DM Phone & Email lead capture",
+        "WhatsApp handoff for captured leads",
         "Contact tagging & segmentation",
-        "Hinglish AI/slang keyword matching",
+        "Multilingual keyword matching (Telugu, Tamil, Kannada, Malayalam, Hinglish)",
     ],
 }
 
@@ -70,6 +72,8 @@ async def get_plans():
                 "interactive_dm_buttons": bool(limits.get("interactive_dm_buttons", False)),
                 "capture_phone_enabled": bool(limits.get("capture_phone_enabled", False)),
                 "contact_tags": bool(limits.get("contact_tags", False)),
+                "whatsapp_handoff": bool(limits.get("whatsapp_handoff", False)),
+                "multilingual_matching": bool(limits.get("multilingual_matching", False)),
                 "features": PLAN_FEATURES.get(plan, []),
                 "pricing": {
                     cycle: (limits["price_inr"] * multiplier)

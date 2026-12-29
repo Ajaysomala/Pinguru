@@ -6,7 +6,7 @@ import hmac
 import asyncio
 from app.config import settings, validate_startup_config
 from app.database import connect_db, disconnect_db
-from app.routes import webhook, auth, automation, dashboard, plans, admin, contacts, billing
+from app.routes import webhook, auth, automation, dashboard, plans, admin, contacts, billing, whatsapp
 from app.services.token_refresh import token_refresh_background_loop
 from app.security import limiter
 from slowapi.errors import RateLimitExceeded
@@ -183,6 +183,7 @@ app.include_router(plans.router,      prefix="/plans",      tags=["Plans"])
 app.include_router(billing.router,    prefix="/billing",    tags=["Billing"])
 app.include_router(admin.router,      prefix="/admin",      tags=["Admin"])
 app.include_router(contacts.router,   prefix="/contacts",   tags=["Contacts"])
+app.include_router(whatsapp.router,   prefix="/whatsapp",   tags=["WhatsApp"])
 
 @app.get("/")
 async def root():

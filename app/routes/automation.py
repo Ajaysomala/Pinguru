@@ -22,14 +22,14 @@ router = APIRouter()
 
 def _normalize_match_mode(match_mode: str | None) -> str:
     mode = (match_mode or "contains").strip().lower()
-    if mode in {"exact", "contains", "starts_with", "hinglish"}:
+    if mode in {"exact", "contains", "starts_with", "hinglish", "multilingual"}:
         return mode
     return "contains"
 
 
 def _resolve_match_mode_for_plan(user_plan: PlanType, requested_mode: str | None) -> str:
     requested = _normalize_match_mode(requested_mode)
-    if requested == "hinglish" and user_plan != PlanType.Pro:
+    if requested in {"hinglish", "multilingual"} and user_plan != PlanType.Pro:
         return "contains"
     return requested
 
@@ -269,7 +269,7 @@ async def create_rule(data: AutomationRuleCreate, db=Depends(get_db), user=Depen
     user_plan = get_plan_type(user.get("plan", PlanType.Free))
     plan_limits = get_plan_limits(user_plan)
     match_mode = _resolve_match_mode_for_plan(user_plan, data.match_mode)
-    hinglish_downgraded = (data.match_mode or "").strip().lower() == "hinglish" and user_plan != PlanType.Pro
+    hinglish_downgraded = (data.match_mode or "").strip().lower() in {"hinglish", "multilingual"} and user_plan != PlanType.Pro
     name, reply_message, keywords = _sanitize_and_validate_rule_payload(data)
     trigger_type = _normalize_trigger_type(data.trigger_type)
     total_rules_count = await db.automation_rules.count_documents({"user_id": str(user["_id"])})
@@ -415,7 +415,7 @@ async def create_rule(data: AutomationRuleCreate, db=Depends(get_db), user=Depen
     rule_doc["_id"] = str(result.inserted_id)
     resp = {"rule": _serialize_rule(rule_doc)}
     if hinglish_downgraded:
-        warning_msg = "Hinglish keyword matching is available on the Pro plan only and has been downgraded to 'contains'."
+        warning_msg = "Hinglish keyword matching is available on the Pro plan only (multilingual matching for Telugu, Tamil, Kannada and Malayalam is included) and has been downgraded to 'contains'."
         resp["warning"] = warning_msg
         resp["rule"]["warning"] = warning_msg
     return resp
@@ -466,8 +466,8 @@ async def update_rule(rule_id: str, data: AutomationRuleCreate, db=Depends(get_d
     hinglish_downgraded = (
         user_plan != PlanType.Pro
         and (
-            (data.match_mode or "").strip().lower() == "hinglish"
-            or existing_rule.get("match_mode") == "hinglish"
+            (data.match_mode or "").strip().lower() in {"hinglish", "multilingual"}
+            or existing_rule.get("match_mode") in {"hinglish", "multilingual"}
         )
     )
 
@@ -617,7 +617,7 @@ async def update_rule(rule_id: str, data: AutomationRuleCreate, db=Depends(get_d
     updated_rule["_id"] = str(updated_rule["_id"])
     resp = {"updated": True, "rule": _serialize_rule(updated_rule)}
     if hinglish_downgraded:
-        warning_msg = "Hinglish keyword matching is available on the Pro plan only and has been downgraded to 'contains'."
+        warning_msg = "Hinglish keyword matching is available on the Pro plan only (multilingual matching for Telugu, Tamil, Kannada and Malayalam is included) and has been downgraded to 'contains'."
         resp["warning"] = warning_msg
         resp["rule"]["warning"] = warning_msg
     return resp

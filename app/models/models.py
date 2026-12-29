@@ -69,6 +69,14 @@ class Contact(BaseModel):
     phone_captured_at: Optional[datetime] = None
     phone_capture_status: Optional[str] = None  # None, "awaiting", "captured"
     phone_capture_rule_id: Optional[str] = None
+    # WhatsApp handoff (all optional; older documents without these fields
+    # keep working and are treated as not-yet-handed-off).
+    whatsapp_number: Optional[str] = None  # normalized international digits
+    whatsapp_opt_in: bool = False  # True once the lead shares their number
+    whatsapp_handoff_status: Optional[str] = None  # None, "ready", "link_generated", "sent", "replied"
+    whatsapp_handoff_at: Optional[datetime] = None
+    whatsapp_last_message_at: Optional[datetime] = None
+    whatsapp_last_inbound_at: Optional[datetime] = None
     tags: List[str] = []
     is_following: Optional[bool] = None
     follow_gate_status: Optional[str] = None
@@ -154,6 +162,9 @@ class UserInDB(BaseModel):
     billing_cycle: Optional[str] = None
     pending_plan_billing_cycle: Optional[str] = None
     checkout_initiated_at: Optional[datetime] = None
+    # Per-user WhatsApp handoff settings:
+    # {enabled, business_number, default_message_template, auto_handoff_enabled}
+    whatsapp_settings: Optional[dict] = None
     is_active: bool = True
     deleted_at: Optional[datetime] = None
     data_deletion_confirmation_code: Optional[str] = None
@@ -267,6 +278,8 @@ PLAN_LIMITS = {
         "interactive_dm_buttons": False,
         "capture_phone_enabled": False,
         "contact_tags": False,
+        "whatsapp_handoff": False,
+        "multilingual_matching": False,
     },
     PlanType.Starter: {
         "dm_limit": None,
@@ -280,6 +293,8 @@ PLAN_LIMITS = {
         "interactive_dm_buttons": True,
         "capture_phone_enabled": True,
         "contact_tags": True,
+        "whatsapp_handoff": True,
+        "multilingual_matching": False,
     },
     PlanType.Pro: {
         "dm_limit": None,
@@ -293,6 +308,8 @@ PLAN_LIMITS = {
         "interactive_dm_buttons": True,
         "capture_phone_enabled": True,
         "contact_tags": True,
+        "whatsapp_handoff": True,
+        "multilingual_matching": True,
     },
 }
 
