@@ -385,9 +385,16 @@ async def verify_whatsapp_webhook(
 async def handle_whatsapp_webhook(request: Request, db=Depends(get_db)):
     """Receive WhatsApp Cloud API events (inbound messages, statuses).
 
-    Stub for now: verifies the Meta signature (same posture as the
-    Instagram webhook), logs receipt, records the event, and marks
-    matching contacts as replied. Full conversation handling comes later.
+    Verifies the Meta signature (same posture as the Instagram webhook),
+    records the event, and marks the owning account's contact as replied.
+
+    Owner scoping: the same lead phone number can exist as a contact under
+    several Pinguru accounts, so an inbound reply must never update contacts
+    across accounts. The owner is resolved from the receiving business
+    number in the webhook metadata (matched against each user's configured
+    ``whatsapp_settings.business_number``); without metadata it is resolved
+    only when exactly one account has a contact with that number. If the
+    owner is ambiguous or unknown, NO contact is updated.
     """
     raw_body = await request.body()
 
@@ -412,30 +419,45 @@ async def handle_whatsapp_webhook(request: Request, db=Depends(get_db)):
         body = {}
 
     now = datetime.now(timezone.utc)
-    inbound_numbers: list[str] = []
+    # (sender number, receiving business number or None) per inbound message.
+    inbound: list[tuple[str, str | None]] = []
     for entry in body.get("entry") or []:
         for change in entry.get("changes") or []:
             value = change.get("value") or {}
+            metadata = value.get("metadata") or {}
+            business_number = normalize_phone(
+                str(metadata.get("display_phone_number") or "")
+            )
             for message in value.get("messages") or []:
                 sender = normalize_phone(str(message.get("from") or ""))
                 if sender:
-                    inbound_numbers.append(sender)
-    logger.info(
-        "WhatsApp webhook received: inbound_messages=%d", len(inbound_numbers)
-    )
+                    inbound.append((sender, business_number))
+    logger.info("WhatsApp webhook received: inbound_messages=%d", len(inbound))
 
     database = db if db is not None else get_db()
     try:
         await database.whatsapp_events.insert_one(
-            {"payload": body, "received_at": now, "inbound_numbers": inbound_numbers}
+            {
+                "payload": body,
+                "received_at": now,
+                "inbound_numbers": [number for number, _ in inbound],
+            }
         )
     except Exception:
         logger.exception("Failed to record WhatsApp webhook event")
 
-    for number in set(inbound_numbers):
+    for number, business_number in set(inbound):
         try:
+            owner_id = await _resolve_inbound_owner(database, number, business_number)
+            if owner_id is None:
+                # Ambiguous or unknown owner: update nothing rather than
+                # touching another account's contact.
+                logger.info(
+                    "WhatsApp inbound reply not attributed: owner ambiguous/unknown"
+                )
+                continue
             await database.contacts.update_many(
-                {"whatsapp_number": number},
+                {"user_id": owner_id, "whatsapp_number": number},
                 {
                     "$set": {
                         "whatsapp_handoff_status": "replied",
@@ -446,4 +468,35 @@ async def handle_whatsapp_webhook(request: Request, db=Depends(get_db)):
         except Exception:
             logger.exception("Failed to mark WhatsApp contact as replied")
 
-    return {"status": "ok", "inbound_messages": len(inbound_numbers)}
+    return {"status": "ok", "inbound_messages": len(inbound)}
+
+
+async def _resolve_inbound_owner(db, number: str, business_number: str | None):
+    """Return the single owning user_id for an inbound reply, else None.
+
+    Candidates are the accounts holding a contact with this number. When the
+    webhook names the receiving business number, candidates narrow to
+    accounts that configured that number as their WhatsApp business number.
+    Exactly one remaining candidate resolves the owner; zero or several
+    means the reply cannot be attributed safely.
+    """
+    candidate_owners: set[str] = set()
+    async for contact in db.contacts.find({"whatsapp_number": number}):
+        owner = contact.get("user_id")
+        if owner is not None:
+            candidate_owners.add(str(owner))
+    if not candidate_owners:
+        return None
+
+    if business_number:
+        matched: set[str] = set()
+        async for user in db.users.find(
+            {"whatsapp_settings.business_number": business_number}
+        ):
+            if str(user.get("_id")) in candidate_owners:
+                matched.add(str(user.get("_id")))
+        candidate_owners = matched
+
+    if len(candidate_owners) == 1:
+        return next(iter(candidate_owners))
+    return None

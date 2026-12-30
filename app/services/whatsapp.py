@@ -3,7 +3,11 @@
 Two delivery paths, in order of preference:
 
 1. WhatsApp Cloud API (Meta Graph API) — only when both
-   ``WHATSAPP_ACCESS_TOKEN`` and ``WHATSAPP_PHONE_NUMBER_ID`` are configured.
+   ``WHATSAPP_ACCESS_TOKEN`` and ``WHATSAPP_PHONE_NUMBER_ID`` are configured
+   AND ``WHATSAPP_SHARED_NUMBER_ACK`` is explicitly true. Those credentials
+   belong to one shared business number, so without the acknowledgement
+   every customer would send from that single number; the default is
+   links-only until per-user numbers exist.
 2. ``wa.me`` deep links — always available, no configuration needed. The
    creator taps the link and the chat opens with the message prefilled.
 
@@ -96,12 +100,26 @@ def build_wa_link(phone: str | None, message: str | None = None) -> str | None:
     return link
 
 
+def shared_number_acknowledged(cfg: Any = None) -> bool:
+    """True only when the operator explicitly opted into shared-number sends."""
+    cfg = cfg or settings
+    ack = getattr(cfg, "WHATSAPP_SHARED_NUMBER_ACK", False)
+    if isinstance(ack, str):
+        return ack.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(ack)
+
+
 def cloud_api_configured(cfg: Any = None) -> bool:
-    """True only when both Cloud API credentials are present."""
+    """True only with both credentials AND the shared-number acknowledgement.
+
+    The configured phone number is a single shared business number: without
+    ``WHATSAPP_SHARED_NUMBER_ACK=true`` no customer message may be sent from
+    it, and callers fall back to wa.me handoff links.
+    """
     cfg = cfg or settings
     token = str(getattr(cfg, "WHATSAPP_ACCESS_TOKEN", "") or "").strip()
     phone_number_id = str(getattr(cfg, "WHATSAPP_PHONE_NUMBER_ID", "") or "").strip()
-    return bool(token and phone_number_id)
+    return bool(token and phone_number_id and shared_number_acknowledged(cfg))
 
 
 async def send_whatsapp_message(
@@ -120,8 +138,9 @@ async def send_whatsapp_message(
     cfg = cfg or settings
     if not cloud_api_configured(cfg):
         raise WhatsAppNotConfiguredError(
-            "WhatsApp Cloud API is not configured "
-            "(WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID unset)"
+            "WhatsApp Cloud API sending is not enabled "
+            "(credentials unset or WHATSAPP_SHARED_NUMBER_ACK not true; "
+            "use the wa.me handoff link instead)"
         )
 
     normalized = normalize_phone(to_phone)

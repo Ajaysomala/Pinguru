@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     WHATSAPP_PHONE_NUMBER_ID: str = ""
     WHATSAPP_WEBHOOK_VERIFY_TOKEN: str = ""
     WHATSAPP_API_VERSION: str = "v22.0"
+    # The Cloud API credentials above belong to ONE shared business number.
+    # Sending from it means every customer's leads receive messages from
+    # that single number. Cloud API sending therefore stays OFF (wa.me
+    # handoff links only) unless this is explicitly set to true. Keep it
+    # false — and WHATSAPP_* empty — in production until per-user WhatsApp
+    # numbers exist.
+    WHATSAPP_SHARED_NUMBER_ACK: bool = False
 
 
 settings = Settings()  # pyright: ignore[reportCallIssue]

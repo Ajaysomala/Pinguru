@@ -67,19 +67,34 @@ def test_build_wa_link_without_message_and_invalid():
 
 # ── Cloud API sender (config-gated, mocked HTTP) ──────────────────────────────
 
-def _cfg(token="", phone_id=""):
+def _cfg(token="", phone_id="", ack=False):
     return SimpleNamespace(
         WHATSAPP_ACCESS_TOKEN=token,
         WHATSAPP_PHONE_NUMBER_ID=phone_id,
         WHATSAPP_API_VERSION="v22.0",
+        WHATSAPP_SHARED_NUMBER_ACK=ack,
     )
 
 
 def test_cloud_api_configured_requires_both_values():
     assert not cloud_api_configured(_cfg())
-    assert not cloud_api_configured(_cfg(token="t"))
-    assert not cloud_api_configured(_cfg(phone_id="123"))
-    assert cloud_api_configured(_cfg(token="t", phone_id="123"))
+    assert not cloud_api_configured(_cfg(token="t", ack=True))
+    assert not cloud_api_configured(_cfg(phone_id="123", ack=True))
+    assert cloud_api_configured(_cfg(token="t", phone_id="123", ack=True))
+
+
+def test_cloud_api_refused_without_shared_number_ack():
+    # Credentials alone must not enable sending from the shared number.
+    assert not cloud_api_configured(_cfg(token="t", phone_id="123"))
+    assert not cloud_api_configured(_cfg(token="t", phone_id="123", ack="false"))
+    with pytest.raises(WhatsAppNotConfiguredError):
+        asyncio.run(
+            send_whatsapp_message(
+                "9876543210", "hi", cfg=_cfg(token="t", phone_id="123")
+            )
+        )
+    # wa.me links remain available regardless.
+    assert build_wa_link("9876543210", "hi").startswith("https://wa.me/919876543210")
 
 
 def test_send_raises_when_not_configured():
@@ -101,7 +116,7 @@ def test_send_via_cloud_api_mocked():
     async def run():
         async with httpx.AsyncClient(transport=transport) as client:
             return await send_whatsapp_message(
-                "9876543210", "Hello!", cfg=_cfg("secret-token", "55501"), client=client
+                "9876543210", "Hello!", cfg=_cfg("secret-token", "55501", ack=True), client=client
             )
 
     result = asyncio.run(run())
@@ -118,7 +133,7 @@ def test_send_cloud_api_error_raises_send_error():
     async def run():
         async with httpx.AsyncClient(transport=transport) as client:
             return await send_whatsapp_message(
-                "9876543210", "Hello!", cfg=_cfg("t", "55501"), client=client
+                "9876543210", "Hello!", cfg=_cfg("t", "55501", ack=True), client=client
             )
 
     with pytest.raises(WhatsAppSendError):
@@ -161,8 +176,14 @@ class _FakeContacts:
     async def count_documents(self, _query):
         return len(self.docs)
 
-    def find(self, _query):
-        return _FakeCursor(list(self.docs))
+    def find(self, query):
+        docs = [
+            doc
+            for doc in self.docs
+            if all(doc.get(key) == value for key, value in (query or {}).items()
+                   if not key.startswith("$"))
+        ]
+        return _FakeCursor(docs)
 
     async def find_one(self, query):
         for doc in self.docs:
@@ -178,17 +199,30 @@ class _FakeContacts:
         return SimpleNamespace(modified_count=1)
 
     async def update_many(self, query, update):
+        self.updates.append((query, update))
         count = 0
         for doc in self.docs:
-            if doc.get("whatsapp_number") == query.get("whatsapp_number"):
+            if all(doc.get(key) == value for key, value in query.items()):
                 doc.update(update.get("$set", {}))
                 count += 1
         return SimpleNamespace(modified_count=count)
 
 
 class _FakeUsers:
-    def __init__(self):
+    def __init__(self, docs=None):
+        self.docs = docs or []
         self.updates = []
+
+    def find(self, query):
+        docs = []
+        for doc in self.docs:
+            settings_doc = doc.get("whatsapp_settings") or {}
+            if query.get("whatsapp_settings.business_number") in (
+                None,
+                settings_doc.get("business_number"),
+            ):
+                docs.append(doc)
+        return _FakeCursor(docs)
 
     async def update_one(self, query, update):
         self.updates.append((query, update))
@@ -204,10 +238,10 @@ class _FakeEvents:
         return SimpleNamespace(inserted_id=ObjectId())
 
 
-def _make_db(contacts):
+def _make_db(contacts, users=None):
     return SimpleNamespace(
         contacts=_FakeContacts(contacts),
-        users=_FakeUsers(),
+        users=_FakeUsers(users),
         whatsapp_events=_FakeEvents(),
     )
 
@@ -460,3 +494,76 @@ def test_webhook_receipt_rejects_bad_signature(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         asyncio.run(handle_whatsapp_webhook(request=request, db=db))
     assert exc.value.status_code == 403
+
+
+def _webhook_request(payload):
+    raw = json.dumps(payload).encode()
+    signature = hmac.new(
+        settings.META_APP_SECRET.encode(), raw, hashlib.sha256
+    ).hexdigest()
+    return _FakeRequest(raw, {"X-Hub-Signature-256": f"sha256={signature}"})
+
+
+def _inbound_payload(sender="919876543210", business_number=None):
+    value = {"messages": [{"from": sender, "type": "text", "text": {"body": "hi"}}]}
+    if business_number:
+        value["metadata"] = {"display_phone_number": business_number}
+    return {"entry": [{"changes": [{"value": value}]}]}
+
+
+def test_webhook_reply_ambiguous_owner_updates_none(monkeypatch):
+    # Same lead number under two owners, no business-number metadata:
+    # the reply must not touch either account's contact.
+    monkeypatch.setattr(settings, "DISABLE_WEBHOOK_SIGNATURE", False)
+    contact_a = _lead(ObjectId(), whatsapp_number="919876543210", whatsapp_opt_in=True)
+    contact_b = _lead(ObjectId(), whatsapp_number="919876543210", whatsapp_opt_in=True)
+    db = _make_db([contact_a, contact_b])
+    result = asyncio.run(
+        handle_whatsapp_webhook(request=_webhook_request(_inbound_payload()), db=db)
+    )
+    assert result == {"status": "ok", "inbound_messages": 1}
+    assert contact_a.get("whatsapp_handoff_status") != "replied"
+    assert contact_b.get("whatsapp_handoff_status") != "replied"
+
+
+def test_webhook_reply_scoped_to_business_number_owner(monkeypatch):
+    # Same lead number under two owners; webhook metadata names owner A's
+    # business number, so only A's contact is marked replied.
+    monkeypatch.setattr(settings, "DISABLE_WEBHOOK_SIGNATURE", False)
+    owner_a, owner_b = ObjectId(), ObjectId()
+    contact_a = _lead(owner_a, whatsapp_number="919876543210", whatsapp_opt_in=True)
+    contact_b = _lead(owner_b, whatsapp_number="919876543210", whatsapp_opt_in=True)
+    users = [
+        {"_id": owner_a, "whatsapp_settings": {"business_number": "918888888888"}},
+        {"_id": owner_b, "whatsapp_settings": {"business_number": "917777777777"}},
+    ]
+    db = _make_db([contact_a, contact_b], users=users)
+    payload = _inbound_payload(business_number="918888888888")
+    result = asyncio.run(
+        handle_whatsapp_webhook(request=_webhook_request(payload), db=db)
+    )
+    assert result == {"status": "ok", "inbound_messages": 1}
+    assert contact_a["whatsapp_handoff_status"] == "replied"
+    assert contact_b.get("whatsapp_handoff_status") != "replied"
+
+
+def test_send_falls_back_to_link_when_ack_missing(monkeypatch):
+    # Credentials configured but shared-number ACK off: no Cloud API send,
+    # wa.me link fallback instead.
+    monkeypatch.setattr(settings, "WHATSAPP_ACCESS_TOKEN", "token")
+    monkeypatch.setattr(settings, "WHATSAPP_PHONE_NUMBER_ID", "55501")
+    monkeypatch.setattr(settings, "WHATSAPP_SHARED_NUMBER_ACK", False)
+    user = {"_id": ObjectId(), "plan": "pro"}
+    contact = _lead(user["_id"])
+    db = _make_db([contact])
+    result = asyncio.run(
+        send_whatsapp_to_lead(
+            contact_id=str(contact["_id"]),
+            data=WhatsAppSendRequest(message="Hi!"),
+            user=user,
+            db=db,
+        )
+    )
+    assert result["sent"] is False
+    assert result["channel"] == "wa_me_link"
+    assert result["wa_link"].startswith("https://wa.me/919876543210")
