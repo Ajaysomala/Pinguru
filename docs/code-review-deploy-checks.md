@@ -42,6 +42,12 @@ them — do not work around it by dropping the unique index.
 
 ## 3. Client IP / `TRUST_PROXY_HEADERS` behind FastAPI Cloud
 
+> Superseded by `docs/CSRF_TRUSTED_IP_ROLLOUT.md` (salvage PR 4):
+> `CLIENT_IP_HEADER` / `TRUSTED_PROXY_IPS` / `TRUSTED_PROXY_COUNT`
+> replace the crude boolean (`TRUST_PROXY_HEADERS=true` still works,
+> now right-read), and the FastAPI Cloud verification steps live
+> there. The notes below are kept for history.
+
 Default is `TRUST_PROXY_HEADERS=false`: `_client_ip()` uses the TCP
 peer address and ignores `X-Forwarded-For` (client-spoofable; trusting
 it unconditionally nullified the email+IP login lockout). Rate

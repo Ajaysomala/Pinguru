@@ -127,3 +127,17 @@ services:
         value: "false"
       - key: TRUST_PROXY_HEADERS
         value: "false"
+      # TEMPLATE ONLY (backend runs on FastAPI Cloud; set real values
+      # there). See docs/CSRF_TRUSTED_IP_ROLLOUT.md for rollout order:
+      # LEGACY_SHARED_COOKIES stays "true" until the X-CSRF-Token
+      # frontend is live everywhere, then "false".
+      - key: CLIENT_IP_HEADER
+        value: ""
+      - key: TRUSTED_PROXY_IPS
+        value: ""
+      - key: TRUSTED_PROXY_COUNT
+        value: "1"
+      - key: RATE_LIMIT_STORAGE_URI
+        value: memory://
+      - key: LEGACY_SHARED_COOKIES
+        value: "true"
