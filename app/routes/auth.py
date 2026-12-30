@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import quote, urlencode
 import base64
 import hashlib
 import hmac
@@ -31,7 +31,16 @@ from app.services.sandbox import (
     seed_demo_data,
 )
 from app.models.models import PLAN_LIMITS, PlanType, UserCreate, get_plan_type
-from app.security import limiter
+from app.security import (
+    clear_session_cookies,
+    client_ip as _trusted_client_ip,
+    get_cookie,
+    legacy_shared_cookie_domain,
+    limiter,
+    new_csrf_token,
+    secure_cookies,
+    set_session_cookie,
+)
 from app.services.email import send_otp_email, send_password_reset_email
 from app.services.instagram import (
     InstagramService,
@@ -133,48 +142,12 @@ def _session_version(user_doc: dict[str, Any]) -> int:
         return 0
 
 
-def _shared_cookie_domain() -> str | None:
-    if settings.ENVIRONMENT.lower() not in {"production", "staging"}:
-        return None
-    frontend_url = (settings.FRONTEND_URL or "").strip()
-    if not frontend_url:
-        return None
-    host = (urlparse(frontend_url).hostname or "").strip().lower()
-    if not host or host in {"localhost", "127.0.0.1"}:
-        return None
-    host_parts = host.split(".")
-    if len(host_parts) < 2:
-        return None
-    return f".{'.'.join(host_parts[-2:])}"
-
-
-def _cookie_cleanup_domains() -> list[str | None]:
-    domains: set[str] = set()
-
-    shared_domain = _shared_cookie_domain()
-    if shared_domain:
-        domains.add(shared_domain)
-        domains.add(shared_domain.lstrip("."))
-
-    for source in (settings.FRONTEND_URL, settings.BASE_URL):
-        host = (urlparse(source or "").hostname or "").strip().lower()
-        if not host or host in {"localhost", "127.0.0.1"}:
-            continue
-        domains.add(host)
-        if host.startswith("www."):
-            domains.add(host[4:])
-
-    return [None, *sorted(domains)]
-
-
 def _client_ip(request: Request) -> str:
-    # X-Forwarded-For is client-spoofable unless a trusted proxy sets it;
-    # trusting it unconditionally nullified the (email, IP) login lockout.
-    if getattr(settings, "TRUST_PROXY_HEADERS", False):
-        forwarded = request.headers.get("x-forwarded-for") or request.headers.get("X-Forwarded-For")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "127.0.0.1"
+    # Trusted-proxy aware (app/security.py): proxy headers are honoured
+    # only when configured and, with TRUSTED_PROXY_IPS set, only from a
+    # trusted peer; X-Forwarded-For is read from the right. A spoofable
+    # header must never key the (email, IP) login lockout.
+    return _trusted_client_ip(request)
 
 
 async def _is_login_locked_for_email_ip(db, email: str, ip: str) -> bool:
@@ -229,35 +202,33 @@ def _is_login_locked(user_doc: dict[str, Any]) -> bool:
 
 
 
-def _set_auth_cookie(response: Response, token: str) -> None:
-    csrf_token = secrets.token_urlsafe(32)
-    cookie_domain = _shared_cookie_domain()
-    response.set_cookie(
-        key="pg_token",
-        value=token,
-        httponly=True,
-        secure=settings.ENVIRONMENT.lower() in {"production", "staging"},
-        samesite="lax",
-        max_age=settings.JWT_EXPIRE_MINUTES * 60,
-        path="/",
-        domain=cookie_domain,
+def _set_auth_cookie(response: Response, token: str, csrf_token: str | None = None) -> str:
+    csrf_token = csrf_token or new_csrf_token()
+    max_age = settings.JWT_EXPIRE_MINUTES * 60
+    set_session_cookie(response, "pg_token", token, max_age=max_age, httponly=True)
+    set_session_cookie(response, "pg_csrf", csrf_token, max_age=max_age, httponly=False)
+    return csrf_token
+
+
+def _auth_response(payload: dict[str, Any], token: str) -> Response:
+    """JSON session response that also returns the CSRF token in the body.
+
+    Once LEGACY_SHARED_COOKIES is off the CSRF cookie is __Host-
+    host-only on the API host, so the frontend (another host) cannot
+    read it from document.cookie and must use this value (or
+    GET /auth/csrf) for the X-CSRF-Token header.
+    """
+    csrf_token = new_csrf_token()
+    response = Response(
+        json.dumps({**payload, "csrf_token": csrf_token}),
+        media_type="application/json",
     )
-    response.set_cookie(
-        key="pg_csrf",
-        value=csrf_token,
-        httponly=False,
-        secure=settings.ENVIRONMENT.lower() in {"production", "staging"},
-        samesite="lax",
-        max_age=settings.JWT_EXPIRE_MINUTES * 60,
-        path="/",
-        domain=cookie_domain,
-    )
+    _set_auth_cookie(response, token, csrf_token)
+    return response
 
 
 def _clear_auth_cookie(response: Response) -> None:
-    for domain in _cookie_cleanup_domains():
-        response.delete_cookie(key="pg_token", path="/", domain=domain)
-        response.delete_cookie(key="pg_csrf", path="/", domain=domain)
+    clear_session_cookies(response, "pg_token", "pg_csrf")
 
 
 def generate_otp() -> str:
@@ -435,7 +406,7 @@ def _oauth_success_redirect() -> RedirectResponse:
 
 async def get_current_user(request: Request, db=Depends(get_db)):
     """Supports cookie-first auth with Bearer fallback for compatibility."""
-    token = request.cookies.get("pg_token")
+    token = get_cookie(request, "pg_token")
 
     if not token:
         auth_header = request.headers.get("Authorization", "")
@@ -493,18 +464,16 @@ async def sandbox_test_login_response(db, email: str, client_ip: str) -> Respons
         meta={"plan": get_plan_type(user.get("plan", PlanType.Free)).value, "seeded": seeded},
     )
     token = create_jwt(str(user["_id"]), _session_version(user))
-    response = Response(
-        json.dumps({
+    return _auth_response(
+        {
             "message": "Sandbox test login",
             "plan": get_plan_type(user.get("plan", PlanType.Free)).name,
             "instagram_connected": bool(user.get("instagram_user_id")),
             "is_test_account": True,
             "sandbox": True,
-        }),
-        media_type="application/json",
+        },
+        token,
     )
-    _set_auth_cookie(response, token)
-    return response
 
 
 # ── Register ──────────────────────────────────────────────────────────────────
@@ -730,16 +699,14 @@ async def verify_email(request: Request, data: OTPVerifyRequest, db=Depends(get_
     )
 
     token = create_jwt(str(user["_id"]), _session_version(user))
-    response = Response(
-        json.dumps({
+    return _auth_response(
+        {
             "message": "Email verified",
             "plan": get_plan_type(user.get("plan", PlanType.Free)).name,
             "instagram_connected": bool(user.get("instagram_user_id")),
-        }),
-        media_type="application/json",
+        },
+        token,
     )
-    _set_auth_cookie(response, token)
-    return response
 
 
 @router.post("/resend-otp")
@@ -949,13 +916,13 @@ async def login(request: Request, data: UserLoginRequest, db=Depends(get_db)):
     await _clear_login_lockout(db, email, client_ip, user=user)
 
     token = create_jwt(str(user["_id"]), _session_version(user))
-    response_data = {
-        "plan": get_plan_type(user.get("plan", PlanType.Free)).name,
-        "instagram_connected": bool(user.get("instagram_user_id")),
-    }
-    response = Response(json.dumps(response_data), media_type="application/json")
-    _set_auth_cookie(response, token)
-    return response
+    return _auth_response(
+        {
+            "plan": get_plan_type(user.get("plan", PlanType.Free)).name,
+            "instagram_connected": bool(user.get("instagram_user_id")),
+        },
+        token,
+    )
 
 
 
@@ -1009,9 +976,37 @@ async def me(request: Request, user=Depends(get_current_user), db: Any = Depends
     }
 
 
+@router.get("/csrf")
+@limiter.limit("60/minute")
+async def csrf_token(request: Request, user=Depends(get_current_user)):
+    """Return the CSRF token for the X-CSRF-Token header.
+
+    The CSRF cookie is host-only on the API host once
+    LEGACY_SHARED_COOKIES is off, so the frontend cannot read it from
+    document.cookie. If the session cookie exists but the CSRF cookie
+    is missing (e.g. it expired first), mint a fresh one. Bearer-token
+    callers also get a token + cookie set, which is harmless.
+    """
+    token = get_cookie(request, "pg_csrf")
+    if token:
+        return {"csrf_token": token}
+    token = new_csrf_token()
+    response = Response(
+        json.dumps({"csrf_token": token}), media_type="application/json"
+    )
+    set_session_cookie(
+        response,
+        "pg_csrf",
+        token,
+        max_age=settings.JWT_EXPIRE_MINUTES * 60,
+        httponly=False,
+    )
+    return response
+
+
 @router.post("/logout")
 async def logout(request: Request, db=Depends(get_db)):
-    token = request.cookies.get("pg_token")
+    token = get_cookie(request, "pg_token")
     if not token:
         auth_header = request.headers.get("Authorization", "")
         if auth_header.lower().startswith("bearer "):
@@ -1040,15 +1035,30 @@ async def logout(request: Request, db=Depends(get_db)):
 async def instagram_initiate(response: Response, user=Depends(get_current_user)):
     nonce = secrets.token_urlsafe(24)
     state = create_oauth_state(str(user["_id"]), nonce=nonce)
+    # Host-only (no Domain): initiate and callback both run on the API
+    # host, so the nonce never needs the shared parent domain — and a
+    # sibling subdomain must not be able to toss/overwrite it. Clear
+    # any legacy shared-domain variants first so a stale one cannot
+    # shadow the fresh host-only cookie in the Cookie header.
+    shared_domain = legacy_shared_cookie_domain()
+    if shared_domain:
+        for domain in (shared_domain, shared_domain.lstrip(".")):
+            response.delete_cookie(
+                key="pg_ig_oauth_nonce",
+                path="/auth/instagram",
+                domain=domain,
+                secure=secure_cookies(),
+                httponly=True,
+                samesite="lax",
+            )
     response.set_cookie(
         key="pg_ig_oauth_nonce",
         value=nonce,
         httponly=True,
-        secure=settings.ENVIRONMENT.lower() in {"production", "staging"},
+        secure=secure_cookies(),
         samesite="lax",
         max_age=600,
         path="/auth/instagram",
-        domain=_shared_cookie_domain(),
     )
     redirect_uri = _instagram_redirect_uri()
     # Use IG_APP_ID (Instagram sub-app) for instagram.com/oauth/authorize
@@ -1414,17 +1424,13 @@ async def google_callback(data: GoogleAuthRequest, db=Depends(get_db)):
             user["email_verified"] = True
 
         token = create_jwt(str(user["_id"]), _session_version(user))
-        response = Response(
-            json.dumps(
-                {
-                    "plan": get_plan_type(user.get("plan", PlanType.Free)).name,
-                    "instagram_connected": bool(user.get("instagram_user_id")),
-                }
-            ),
-            media_type="application/json",
+        return _auth_response(
+            {
+                "plan": get_plan_type(user.get("plan", PlanType.Free)).name,
+                "instagram_connected": bool(user.get("instagram_user_id")),
+            },
+            token,
         )
-        _set_auth_cookie(response, token)
-        return response
 
     except ValueError as e:
         raise HTTPException(status_code=400, detail="Google authentication failed.")

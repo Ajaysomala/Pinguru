@@ -86,9 +86,36 @@ class Settings(BaseSettings):
     # staging, or test; production refuses to boot with this set.
     SANDBOX_MODE: bool = False
     DISABLE_WEBHOOK_SIGNATURE: bool = False
-    # Only trust X-Forwarded-For when a known proxy sets it. Default off:
-    # a spoofable header must not key login lockouts.
+    # Legacy switch: only trust X-Forwarded-For when a known proxy sets
+    # it. Default off: a spoofable header must not key login lockouts.
+    # Kept for backward compatibility — true is now treated as
+    # CLIENT_IP_HEADER=x-forwarded-for with right-read parsing (see
+    # app/security.py). Prefer CLIENT_IP_HEADER for new setups.
     TRUST_PROXY_HEADERS: bool = False
+    # Real client IP behind a proxy. Leave empty to use the direct peer.
+    # Set to "cf-connecting-ip", "x-real-ip" or "x-forwarded-for" ONLY
+    # when that header is set/overwritten by a proxy you control
+    # (FastAPI Cloud verification steps: docs/CSRF_TRUSTED_IP_ROLLOUT.md).
+    CLIENT_IP_HEADER: str = ""
+    # Comma-separated IPs/CIDRs of proxies allowed to set
+    # CLIENT_IP_HEADER. Empty = trust the header from any peer (only
+    # safe when the origin is reachable solely through that proxy).
+    TRUSTED_PROXY_IPS: str = ""
+    # For x-forwarded-for: number of trusted proxies that append to the
+    # header; the client IP is read that many entries from the right.
+    TRUSTED_PROXY_COUNT: int = 1
+    # Rate-limit store. "memory://" is per-process; use a mongodb:// or
+    # redis:// URI when running more than one worker/instance so limits
+    # are shared. Changing it requires a restart.
+    RATE_LIMIT_STORAGE_URI: str = "memory://"
+    # Cookie transition switch. True (safe default) keeps the old
+    # shared parent-domain cookies (pg_token/pg_csrf on .pinguru.me) so
+    # deploying this backend cannot break a frontend that still reads
+    # the CSRF cookie. Once the frontend that fetches /auth/csrf and
+    # sends X-CSRF-Token is live everywhere, set false to switch to
+    # __Host- host-only cookies (one-time sign-out for everyone).
+    # Rollout order: docs/CSRF_TRUSTED_IP_ROLLOUT.md.
+    LEGACY_SHARED_COOKIES: bool = True
 
     @field_validator("ENVIRONMENT", mode="before")
     @classmethod
@@ -179,6 +206,46 @@ def validate_startup_config(target_settings: Settings | None = None) -> None:
         logger.warning(
             "Staging is configured with Razorpay live keys; staging should "
             "use rzp_test_* keys (see docs/ENVIRONMENTS.md)"
+        )
+
+    # Trusted client-IP config: a typo here silently changes who the
+    # rate limiter / login lockout thinks the client is, so validate it
+    # loudly at boot in every environment.
+    import ipaddress
+    import re as _re
+
+    client_ip_header = str(getattr(cfg, "CLIENT_IP_HEADER", "") or "").strip().lower()
+    if client_ip_header and not _re.fullmatch(r"[a-z0-9-]+", client_ip_header):
+        raise RuntimeError(
+            "Startup validation failed: CLIENT_IP_HEADER must be a plain "
+            f"header name like 'x-forwarded-for', got {client_ip_header!r}"
+        )
+    for raw in str(getattr(cfg, "TRUSTED_PROXY_IPS", "") or "").split(","):
+        value = raw.strip()
+        if not value:
+            continue
+        try:
+            ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            raise RuntimeError(
+                "Startup validation failed: TRUSTED_PROXY_IPS entry "
+                f"{value!r} is not a valid IP or CIDR"
+            )
+    try:
+        trusted_proxy_count = int(getattr(cfg, "TRUSTED_PROXY_COUNT", 1) or 1)
+    except (TypeError, ValueError):
+        trusted_proxy_count = 0
+    if not (1 <= trusted_proxy_count <= 10):
+        raise RuntimeError(
+            "Startup validation failed: TRUSTED_PROXY_COUNT must be between 1 and 10"
+        )
+    if env in ("production", "staging") and bool(
+        getattr(cfg, "LEGACY_SHARED_COOKIES", True)
+    ):
+        logger.warning(
+            "LEGACY_SHARED_COOKIES is on: session cookies use the shared "
+            "parent domain. Turn it off once the X-CSRF-Token frontend is "
+            "live everywhere (docs/CSRF_TRUSTED_IP_ROLLOUT.md)"
         )
 
     # Fail closed: anything that is not explicitly development/test is

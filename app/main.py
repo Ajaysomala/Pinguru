@@ -25,18 +25,28 @@ from app.routes import webhook, auth, automation, dashboard, plans, admin, conta
 from app.routes.billing import billing_pending_expiry_background_loop
 from app.services.dm_delivery import dm_retry_background_loop
 from app.services.token_refresh import token_refresh_background_loop
-from app.security import limiter
+from app.security import get_cookie, limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 SAFE_HTTP_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
+# CSRF (double-submit token + Origin) applies only to cookie-authenticated
+# state-changing requests. Signature-verified webhooks carry no session
+# cookie and must never be blocked by a stray cookie in the caller's jar;
+# Bearer-token API clients are likewise exempt (a cross-site form cannot
+# set an Authorization header). Logout stays exempt so a stale CSRF
+# cookie can never trap a user in a session.
 CSRF_EXEMPT_PATHS = {
     "/auth/logout",
+    "/admin/logout",
     "/admin/auth/logout",
     "/auth/data-deletion-callback",
     "/auth/meta/data-deletion",
     "/auth/deauthorize",
     "/auth/meta/deauthorize",
+    "/billing/razorpay-webhook",
+    "/whatsapp/webhook",
 }
+CSRF_EXEMPT_PREFIXES = ("/webhook/",)
 PRE_AUTH_USER_PATHS = {
     "/auth/login",
     "/auth/register",
@@ -109,11 +119,31 @@ async def rate_limit_handler(request, exc):
 
 @app.middleware("http")
 async def add_security_headers(request, call_next):
-    has_user_cookie = bool(request.cookies.get("pg_token"))
-    has_admin_cookie = bool(request.cookies.get("pg_admin_token"))
+    # Mode-aware names: __Host-pg_token in production/staging once
+    # LEGACY_SHARED_COOKIES is off, plain pg_token otherwise.
+    has_user_cookie = bool(get_cookie(request, "pg_token"))
+    has_admin_cookie = bool(get_cookie(request, "pg_admin_token"))
     path = request.url.path
     is_pre_auth_user_route = path in PRE_AUTH_USER_PATHS
     is_pre_auth_admin_route = path in PRE_AUTH_ADMIN_PATHS
+    is_csrf_exempt = path in CSRF_EXEMPT_PATHS or path.startswith(CSRF_EXEMPT_PREFIXES)
+    auth_header = (request.headers.get("authorization") or "").strip()
+    has_bearer_token = auth_header.lower().startswith("bearer ") and bool(
+        auth_header[7:].strip()
+    )
+    # Cookie-auth only: no cookie, a Bearer header, a pre-auth route, or
+    # a signature-verified webhook never needs a CSRF token. Only the
+    # route-relevant cookie counts (admin cookie on /admin/*, user
+    # cookie elsewhere), so holding the other session cannot turn a
+    # plain 401 into a CSRF 403.
+    has_relevant_cookie = has_admin_cookie if path.startswith("/admin") else has_user_cookie
+    csrf_applies = (
+        has_relevant_cookie
+        and not has_bearer_token
+        and not is_csrf_exempt
+        and not is_pre_auth_user_route
+        and not is_pre_auth_admin_route
+    )
 
     if request.method.upper() not in SAFE_HTTP_METHODS:
         origin = (request.headers.get("origin") or "").rstrip("/")
@@ -122,7 +152,7 @@ async def add_security_headers(request, call_next):
                 allowed_origin_values = {value.rstrip("/") for value in allowed_admin_origins}
             elif is_pre_auth_user_route:
                 allowed_origin_values = {value.rstrip("/") for value in allowed_user_origins}
-            elif (has_user_cookie or has_admin_cookie) and path not in CSRF_EXEMPT_PATHS:
+            elif csrf_applies:
                 allowed_origin_values = {value.rstrip("/") for value in allowed_origins}
             else:
                 allowed_origin_values = set()
@@ -130,12 +160,12 @@ async def add_security_headers(request, call_next):
             if allowed_origin_values and origin not in allowed_origin_values:
                 return JSONResponse(status_code=403, content={"detail": "Invalid request origin"})
 
-        if (has_user_cookie or has_admin_cookie) and path not in CSRF_EXEMPT_PATHS and not is_pre_auth_user_route and not is_pre_auth_admin_route:
+        if csrf_applies:
             csrf_header = request.headers.get("X-CSRF-Token") or ""
             # Choose by route, not cookie presence: a browser holding
             # both cookies must use the user CSRF cookie on user routes.
             csrf_cookie_name = "pg_admin_csrf" if path.startswith("/admin") else "pg_csrf"
-            csrf_cookie = request.cookies.get(csrf_cookie_name) or ""
+            csrf_cookie = get_cookie(request, csrf_cookie_name) or ""
             if not csrf_header or not csrf_cookie or not hmac.compare_digest(csrf_header, csrf_cookie):
                 return JSONResponse(status_code=403, content={"detail": "Invalid CSRF token"})
 
