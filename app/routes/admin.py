@@ -175,7 +175,7 @@ def _user_selector(user_id: str) -> dict[str, Any]:
 
 
 def _shared_cookie_domain() -> str | None:
-    if settings.ENVIRONMENT.lower() != "production":
+    if settings.ENVIRONMENT.lower() not in {"production", "staging"}:
         return None
     frontend_url = (settings.FRONTEND_URL or "").strip()
     if not frontend_url:
@@ -215,7 +215,7 @@ def _set_admin_cookie(response: Response, token: str) -> None:
         key="pg_admin_token",
         value=token,
         httponly=True,
-        secure=settings.ENVIRONMENT.lower() == "production",
+        secure=settings.ENVIRONMENT.lower() in {"production", "staging"},
         samesite="lax",
         max_age=3600,
         path="/",
@@ -225,7 +225,7 @@ def _set_admin_cookie(response: Response, token: str) -> None:
         key="pg_admin_csrf",
         value=csrf_token,
         httponly=False,
-        secure=settings.ENVIRONMENT.lower() == "production",
+        secure=settings.ENVIRONMENT.lower() in {"production", "staging"},
         samesite="lax",
         max_age=3600,
         path="/",

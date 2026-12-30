@@ -122,3 +122,8 @@ services:
         value: production
       - key: DISABLE_WEBHOOK_SIGNATURE
         value: "false"
+      # Sandbox backdoors must stay OFF in production (boot fails otherwise).
+      - key: SANDBOX_MODE
+        value: "false"
+      - key: TRUST_PROXY_HEADERS
+        value: "false"

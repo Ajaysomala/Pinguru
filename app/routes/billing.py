@@ -12,12 +12,18 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from pydantic import BaseModel, Field
 
-from app.config import settings
+from app.config import sandbox_active, settings
 from app.database import get_db
 from app.models.models import PlanType, get_plan_limits, get_plan_type
 from app.routes.auth import get_current_user
 from app.security import limiter
 from app.services.email import send_subscription_expired_email
+from app.services.sandbox import (
+    SANDBOX_CARD_LAST4,
+    audit_sandbox,
+    effective_razorpay_webhook_secret,
+    new_sandbox_subscription_id,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -105,7 +111,10 @@ def _ensure_razorpay_checkout_ready(target_plan: PlanType, billing_cycle: str) -
 
 
 def _ensure_razorpay_webhook_ready() -> None:
-    if not (settings.RAZORPAY_WEBHOOK_SECRET or "").strip():
+    # In sandbox mock mode (no secret configured) a documented sandbox
+    # fallback secret signs/verifies simulated events; outside sandbox
+    # an empty secret still fails closed.
+    if not effective_razorpay_webhook_secret():
         raise HTTPException(status_code=503, detail="Webhook secret is not configured")
 
 
@@ -115,7 +124,11 @@ def _normalize_user_plan(user_doc: dict[str, Any]) -> PlanType:
 
 async def _cancel_razorpay_subscription(sub_id: str) -> bool:
     """Best-effort provider cancel. True if cancelled/already gone/unconfigured."""
-    if not sub_id or not _is_razorpay_configured():
+    if not sub_id or str(sub_id).startswith("sub_sandbox_"):
+        # Sandbox mock subscriptions exist only in our database; never
+        # send them to Razorpay.
+        return True
+    if not _is_razorpay_configured():
         return True
     auth = (settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
     try:
@@ -273,6 +286,26 @@ async def _clear_stale_pending_checkout(db, user: dict[str, Any]) -> bool:
     return True
 
 
+async def _claim_pending_checkout(db, user, sub_id, target_plan, billing_cycle) -> bool:
+    """Atomically claim the pending-checkout slot. False if already taken."""
+    update = {
+        "$set": {
+            "pending_razorpay_subscription_id": sub_id,
+            "pending_plan": target_plan.value,
+            "pending_plan_billing_cycle": billing_cycle,
+            "checkout_initiated_at": datetime.now(timezone.utc),
+        }
+    }
+    claimed = await db.users.update_one({"_id": user["_id"], "pending_plan": None}, update)
+    if getattr(claimed, "matched_count", 0):
+        return True
+    # Legacy docs may lack pending_plan entirely; retry claim for those.
+    claimed = await db.users.update_one(
+        {"_id": user["_id"], "pending_plan": {"$exists": False}}, update
+    )
+    return bool(getattr(claimed, "matched_count", 0))
+
+
 @router.post("/create-checkout")
 @limiter.limit("10/minute")
 async def create_checkout_session(
@@ -301,6 +334,30 @@ async def create_checkout_session(
     pending_plan = user.get("pending_plan")
     if pending_plan in {PlanType.Starter.value, PlanType.Pro.value}:
         raise HTTPException(status_code=409, detail="A checkout is already pending confirmation")
+
+    if sandbox_active() and user.get("is_test_account"):
+        # Mock sandbox provider: no Razorpay call, no live/test keys.
+        # The frontend collects the sandbox test card and posts it to
+        # POST /sandbox/pay, which fires the real webhook handler.
+        sub_id = new_sandbox_subscription_id()
+        if not await _claim_pending_checkout(db, user, sub_id, target_plan, billing_cycle):
+            raise HTTPException(status_code=409, detail="A checkout is already pending confirmation")
+        await audit_sandbox(
+            db, "sandbox_checkout_created", email=user.get("email"),
+            user_id=user["_id"], meta={"plan": target_plan.value, "billing_cycle": billing_cycle},
+        )
+        return {
+            "subscription_id": sub_id,
+            "checkout_url": f"{_frontend_base_url()}/billing?provider=sandbox&subscription_id={sub_id}",
+            "key_id": "sandbox",
+            "prefill_email": user["email"],
+            "plan": target_plan.value,
+            "billing_cycle": billing_cycle,
+            "provider": "sandbox",
+            "sandbox": True,
+            "test_card_last4": SANDBOX_CARD_LAST4,
+            "pay_endpoint": "/sandbox/pay",
+        }
 
     _ensure_razorpay_checkout_ready(target_plan, billing_cycle)
 
@@ -343,33 +400,8 @@ async def create_checkout_session(
     # orphaned the still-active subscription on upgrade (double billing,
     # and its later cancellation found nobody). Claim atomically so two
     # concurrent checkouts cannot both proceed.
-    claimed = await db.users.update_one(
-        {"_id": user["_id"], "pending_plan": None},
-        {
-            "$set": {
-                "pending_razorpay_subscription_id": sub_id,
-                "pending_plan": target_plan.value,
-                "pending_plan_billing_cycle": billing_cycle,
-                "checkout_initiated_at": datetime.now(timezone.utc),
-            }
-        },
-    )
-    if not getattr(claimed, "matched_count", 0):
-        # Lost the race (or legacy pending without pending_plan=None):
-        # cancel the subscription we just created and report conflict.
-        # Legacy docs may lack pending_plan entirely; retry claim for those.
-        claimed = await db.users.update_one(
-            {"_id": user["_id"], "pending_plan": {"$exists": False}},
-            {
-                "$set": {
-                    "pending_razorpay_subscription_id": sub_id,
-                    "pending_plan": target_plan.value,
-                    "pending_plan_billing_cycle": billing_cycle,
-                    "checkout_initiated_at": datetime.now(timezone.utc),
-                }
-            },
-        )
-    if not getattr(claimed, "matched_count", 0):
+    if not await _claim_pending_checkout(db, user, sub_id, target_plan, billing_cycle):
+        # Lost the race: cancel the subscription we just created.
         await _cancel_razorpay_subscription(str(sub_id))
         raise HTTPException(status_code=409, detail="A checkout is already pending confirmation")
 
@@ -381,6 +413,8 @@ async def create_checkout_session(
         "prefill_email": user["email"],
         "plan": target_plan.value,
         "billing_cycle": billing_cycle,
+        "provider": "razorpay",
+        "sandbox": False,
     }
 
 
@@ -388,6 +422,8 @@ async def create_checkout_session(
 async def get_customer_portal_url(user=Depends(get_current_user)):
     frontend_base = _frontend_base_url()
     sub_id = user.get("razorpay_subscription_id")
+    if sub_id and str(sub_id).startswith("sub_sandbox_"):
+        return {"portal_url": f"{frontend_base}/billing?portal=sandbox&message={quote('Sandbox subscription: manage it from the sandbox testing panel')}"}
     if not sub_id or not _is_razorpay_configured():
         return {"portal_url": f"{frontend_base}/billing?portal=unavailable&message={quote('No active subscription found')}"}
     return {"portal_url": f"https://razorpay.com/subscription/{quote(str(sub_id), safe='')}"}
@@ -569,7 +605,7 @@ async def razorpay_webhook(request: Request, db=Depends(get_db)):
     if not signature:
         raise HTTPException(status_code=400, detail="Missing signature")
 
-    expected = hmac.new(settings.RAZORPAY_WEBHOOK_SECRET.encode(), raw_body, hashlib.sha256).hexdigest()
+    expected = hmac.new(effective_razorpay_webhook_secret().encode(), raw_body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, signature):
         raise HTTPException(status_code=400, detail="Invalid webhook signature")
 
@@ -707,6 +743,29 @@ async def _process_razorpay_event(db, event: dict[str, Any], event_type: str) ->
                  "terminal_razorpay_subscription_ids": terminal_ids},
             )
 
+    elif event_type == "subscription.charged":
+        # Renewal charge succeeded. Only the active subscription may be
+        # marked charged; a halted/paused plan is restored by
+        # subscription.resumed, not by a stray charged event.
+        if not incoming_sub_id:
+            return {"status": "ok"}
+        user_doc = await db.users.find_one({"razorpay_subscription_id": incoming_sub_id})
+        if user_doc is None or _normalize_user_plan(user_doc) == PlanType.Free:
+            logger.warning("Charged event for unknown/inactive subscription %s", incoming_sub_id)
+            return {"status": "ok"}
+        update_set = {
+            "subscription_status": "active",
+            "subscription_last_charged_at": datetime.now(timezone.utc),
+        }
+        if entity.get("current_end"):
+            try:
+                update_set["subscription_current_end"] = datetime.fromtimestamp(
+                    int(entity["current_end"]), tz=timezone.utc
+                )
+            except (TypeError, ValueError, OverflowError):
+                pass
+        await db.users.update_one({"_id": user_doc["_id"]}, {"$set": update_set})
+
     elif event_type in (
         "subscription.cancelled",
         "subscription.expired",
@@ -821,11 +880,15 @@ async def get_billing_status(user=Depends(get_current_user)):
     sub_id = user.get("razorpay_subscription_id") if current_plan != PlanType.Free else None
     is_active_paid = current_plan in {PlanType.Starter, PlanType.Pro} and bool(sub_id)
 
+    is_sandbox = sandbox_active()
     return {
         "current_plan": current_plan.value,
         "pending_plan": pending_plan,
         "subscription_id": sub_id,
-        "payment_provider": "razorpay",
+        "payment_provider": "sandbox" if (is_sandbox and user.get("is_test_account")) else "razorpay",
+        "sandbox": is_sandbox,
+        "is_test_account": bool(user.get("is_test_account", False)),
+        "subscription_status": user.get("subscription_status"),
         "is_active_paid": is_active_paid,
         "is_checkout_pending": pending_plan is not None,
         "current_billing_cycle": current_billing_cycle,

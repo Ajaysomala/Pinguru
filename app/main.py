@@ -4,9 +4,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 import hmac
 import asyncio
-from app.config import settings, validate_startup_config
+from app.config import sandbox_active, settings, validate_startup_config
 from app.database import connect_db, disconnect_db, get_db
-from app.routes import webhook, auth, automation, dashboard, plans, admin, contacts, billing
+from app.routes import webhook, auth, automation, dashboard, plans, admin, contacts, billing, sandbox
 from app.services.token_refresh import token_refresh_background_loop
 from app.security import limiter
 from slowapi.errors import RateLimitExceeded
@@ -32,6 +32,9 @@ PRE_AUTH_USER_PATHS = {
     "/auth/google/callback",
     "/auth/forgot-password/request",
     "/auth/forgot-password/reset",
+    # Sandbox test login is pre-auth like /auth/login; the endpoint
+    # itself 404s unless sandbox mode is active.
+    "/sandbox/test-login",
 }
 PRE_AUTH_ADMIN_PATHS = {
     "/admin/login",
@@ -62,9 +65,9 @@ app = FastAPI(
     description="Instagram DM Automation SaaS Backend",
     version="1.0.0",
     lifespan=lifespan,
-    docs_url="/docs" if settings.ENVIRONMENT.lower() == "development" else None,
-    redoc_url="/redoc" if settings.ENVIRONMENT.lower() == "development" else None,
-    openapi_url="/openapi.json" if settings.ENVIRONMENT.lower() == "development" else None,
+    docs_url="/docs" if (settings.ENVIRONMENT.lower() == "development" or sandbox_active()) else None,
+    redoc_url="/redoc" if (settings.ENVIRONMENT.lower() == "development" or sandbox_active()) else None,
+    openapi_url="/openapi.json" if (settings.ENVIRONMENT.lower() == "development" or sandbox_active()) else None,
 )
 
 app.state.limiter = limiter
@@ -120,7 +123,7 @@ async def add_security_headers(request, call_next):
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Cross-Origin-Resource-Policy"] = "same-site"
-    if settings.ENVIRONMENT.lower() == "production":
+    if settings.ENVIRONMENT.lower() in {"production", "staging"}:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     if request.url.path in {"/docs", "/redoc", "/openapi.json"}:
         response.headers["Content-Security-Policy"] = (
@@ -136,10 +139,10 @@ async def add_security_headers(request, call_next):
     return response
 
 environment = settings.ENVIRONMENT.lower()
-if environment == "production" and not settings.FRONTEND_URL:
-    raise RuntimeError("FRONTEND_URL must be set in production")
+if environment in {"production", "staging"} and not settings.FRONTEND_URL:
+    raise RuntimeError(f"FRONTEND_URL must be set in {environment}")
 
-if environment == "production" and settings.FRONTEND_URL:
+if environment in {"production", "staging"} and settings.FRONTEND_URL:
     frontend_origin = settings.FRONTEND_URL.strip()
     frontend_host = (frontend_origin.split("//", 1)[1] if "//" in frontend_origin else frontend_origin).split("/", 1)[0].strip()
     frontend_scheme = "https://" if frontend_origin.startswith("https://") else "http://"
@@ -195,6 +198,7 @@ app.include_router(plans.router,      prefix="/plans",      tags=["Plans"])
 app.include_router(billing.router,    prefix="/billing",    tags=["Billing"])
 app.include_router(admin.router,      prefix="/admin",      tags=["Admin"])
 app.include_router(contacts.router,   prefix="/contacts",   tags=["Contacts"])
+app.include_router(sandbox.router,    prefix="/sandbox",    tags=["Sandbox"])
 
 @app.get("/")
 async def root():

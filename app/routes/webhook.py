@@ -11,7 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
-from app.config import settings
+from app.config import sandbox_active, settings
 from app.database import get_db
 from app.models.models import PlanType, TriggerType, get_plan_limits, get_plan_type
 from app.services.instagram import InstagramService, is_permanent_meta_auth_error
@@ -1372,8 +1372,12 @@ async def handle_webhook(
 
 @router.post("/dev/simulate")
 async def simulate_webhook(data: WebhookSimulateRequest, db=Depends(get_db)):
-    if settings.ENVIRONMENT.lower() != "development":
-        raise HTTPException(status_code=403, detail="Simulator is available only in development")
+    # Sandbox-only (development/staging/test + SANDBOX_MODE=true).
+    # 404 outside sandbox so the surface is not advertised in prod.
+    # Prefer POST /sandbox/instagram/simulate, which is authenticated
+    # and scoped to the caller's test account.
+    if not sandbox_active():
+        raise HTTPException(status_code=404, detail="Not found")
 
     payload_json = json.dumps(data.payload, separators=(",", ":"))
     raw_body = payload_json.encode("utf-8")
@@ -1395,6 +1399,8 @@ async def simulate_webhook(data: WebhookSimulateRequest, db=Depends(get_db)):
 
 @router.get("/dev/sample-payload")
 async def sample_payloads():
+    if not sandbox_active():
+        raise HTTPException(status_code=404, detail="Not found")
     return {
         "dm_keyword": {
             "entry": [

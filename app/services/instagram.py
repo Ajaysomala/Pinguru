@@ -5,7 +5,7 @@ import socket
 import urllib.parse
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from app.config import settings
+from app.config import sandbox_active, settings
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +112,15 @@ def _safe_json(resp) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _is_sandbox_token(decrypted_token: str) -> bool:
+    """Fake tokens seeded for sandbox test accounts (see services/sandbox).
+
+    Only meaningful while sandbox mode is active; in production this is
+    always False and the token is treated like any other (invalid) one.
+    """
+    return sandbox_active() and str(decrypted_token or "").startswith("sandbox:")
+
+
 class InstagramService:
 
     @staticmethod
@@ -192,6 +201,9 @@ class InstagramService:
         except (InvalidToken, ValueError) as exc:
             logger.error("Failed to decrypt access token in send_dm: %s", exc)
             return {"success": False, "error": "Invalid or corrupted access token", "status_code": 401, "error_code": 190}
+        if _is_sandbox_token(access_token):
+            logger.info("Sandbox DM simulated (no Meta call) recipient=%s comment_id=%s", recipient_ig_id, comment_id)
+            return {"success": True, "data": {"sandbox": True, "recipient_id": recipient_ig_id}}
         endpoint_id = ig_user_id or "me"
         url = f"{BASE_GRAPH_IG}/{endpoint_id}/messages"
         recipient_payload = {"comment_id": comment_id} if comment_id else {"id": recipient_ig_id}
@@ -345,6 +357,8 @@ class InstagramService:
         except (InvalidToken, ValueError) as exc:
             logger.error("Failed to decrypt access token in get_messaging_user_profile: %s", exc)
             return {}
+        if _is_sandbox_token(decrypted):
+            return {"name": "Sandbox Fan", "username": "sandbox.fan", "is_user_follow_business": False}
         url = f"{BASE_GRAPH_IG}/{instagram_scoped_user_id}"
         params = {
             "fields": "name,username,is_user_follow_business",
@@ -563,6 +577,9 @@ class InstagramService:
         except (InvalidToken, ValueError) as exc:
             logger.error("Failed to decrypt access token in reply_to_comment: %s", exc)
             return {"success": False, "error": "Invalid or corrupted access token"}
+        if _is_sandbox_token(decrypted):
+            logger.info("Sandbox comment reply simulated (no Meta call) comment_id=%s", comment_id)
+            return {"success": True, "sandbox": True}
         try:
             async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
                 resp = await client.post(url, data={

@@ -105,6 +105,11 @@ async def _create_indexes(db) -> None:
     # ── admin_audit ────────────────────────────────────────────────────────────
     await _safe_create_index(db.admin_audit, [("createdAt", DESCENDING)])
 
+    # ── sandbox (test accounts + audit; only populated in sandbox mode) ──────
+    await _safe_create_index(db.users, "is_test_account", sparse=True)
+    await _safe_create_index(db.sandbox_audit, [("created_at", DESCENDING)])
+    await _safe_create_index(db.sandbox_audit, [("email", ASCENDING), ("created_at", DESCENDING)])
+
     logger.info("✅ MongoDB indexes created")
 
 
