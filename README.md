@@ -143,3 +143,18 @@ npm run audit
 | POST   | /plans/razorpay-webhook       | Razorpay webhook       |
 | GET    | /webhook/instagram            | Meta verification      |
 | POST   | /webhook/instagram            | Meta events            |
+
+---
+
+## 🧪 Environments & Sandbox Testing
+
+- **Environments** (dev / staging / production, FastAPI Cloud staging
+  setup, promotion flow): [docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md)
+- **Sandbox testing** (test login `free|starter|pro@test1234.com` with
+  OTP `1234`, mock card payments, billing/Instagram simulators):
+  [docs/SANDBOX_TESTING.md](docs/SANDBOX_TESTING.md)
+- **Instagram testing** (Meta app roles/test users, webhooks per env,
+  tunnels, QA checklist): [docs/INSTAGRAM_TESTING.md](docs/INSTAGRAM_TESTING.md)
+
+Sandbox backdoors require `ENVIRONMENT=development|staging|test` **and**
+`SANDBOX_MODE=true`; production refuses to boot with sandbox enabled.

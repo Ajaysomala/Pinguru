@@ -4,9 +4,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 import hmac
 import asyncio
-from app.config import settings, validate_startup_config
-from app.database import connect_db, disconnect_db
-from app.routes import webhook, auth, automation, dashboard, plans, admin, contacts, billing, whatsapp
+from app.config import sandbox_active, settings, validate_startup_config
+from app.database import connect_db, disconnect_db, get_db
+from app.routes import webhook, auth, automation, dashboard, plans, admin, contacts, billing, sandbox, whatsapp
 from app.services.token_refresh import token_refresh_background_loop
 from app.security import limiter
 from slowapi.errors import RateLimitExceeded
@@ -26,8 +26,15 @@ CSRF_EXEMPT_PATHS = {
 }
 PRE_AUTH_USER_PATHS = {
     "/auth/login",
+    "/auth/register",
+    "/auth/verify-email",
+    "/auth/resend-otp",
+    "/auth/google/callback",
     "/auth/forgot-password/request",
     "/auth/forgot-password/reset",
+    # Sandbox test login is pre-auth like /auth/login; the endpoint
+    # itself 404s unless sandbox mode is active.
+    "/sandbox/test-login",
 }
 PRE_AUTH_ADMIN_PATHS = {
     "/admin/login",
@@ -58,12 +65,18 @@ app = FastAPI(
     description="Instagram DM Automation SaaS Backend",
     version="1.0.0",
     lifespan=lifespan,
-    docs_url="/docs" if settings.ENVIRONMENT.lower() == "development" else None,
-    redoc_url="/redoc" if settings.ENVIRONMENT.lower() == "development" else None,
-    openapi_url="/openapi.json" if settings.ENVIRONMENT.lower() == "development" else None,
+    docs_url="/docs" if (settings.ENVIRONMENT.lower() == "development" or sandbox_active()) else None,
+    redoc_url="/redoc" if (settings.ENVIRONMENT.lower() == "development" or sandbox_active()) else None,
+    openapi_url="/openapi.json" if (settings.ENVIRONMENT.lower() == "development" or sandbox_active()) else None,
 )
 
 app.state.limiter = limiter
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request, exc):
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
 @app.exception_handler(RateLimitExceeded)
@@ -96,7 +109,9 @@ async def add_security_headers(request, call_next):
 
         if (has_user_cookie or has_admin_cookie) and path not in CSRF_EXEMPT_PATHS and not is_pre_auth_user_route and not is_pre_auth_admin_route:
             csrf_header = request.headers.get("X-CSRF-Token") or ""
-            csrf_cookie_name = "pg_admin_csrf" if has_admin_cookie else "pg_csrf"
+            # Choose by route, not cookie presence: a browser holding
+            # both cookies must use the user CSRF cookie on user routes.
+            csrf_cookie_name = "pg_admin_csrf" if path.startswith("/admin") else "pg_csrf"
             csrf_cookie = request.cookies.get(csrf_cookie_name) or ""
             if not csrf_header or not csrf_cookie or not hmac.compare_digest(csrf_header, csrf_cookie):
                 return JSONResponse(status_code=403, content={"detail": "Invalid CSRF token"})
@@ -108,7 +123,7 @@ async def add_security_headers(request, call_next):
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Cross-Origin-Resource-Policy"] = "same-site"
-    if settings.ENVIRONMENT.lower() == "production":
+    if settings.ENVIRONMENT.lower() in {"production", "staging"}:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     if request.url.path in {"/docs", "/redoc", "/openapi.json"}:
         response.headers["Content-Security-Policy"] = (
@@ -124,10 +139,10 @@ async def add_security_headers(request, call_next):
     return response
 
 environment = settings.ENVIRONMENT.lower()
-if environment == "production" and not settings.FRONTEND_URL:
-    raise RuntimeError("FRONTEND_URL must be set in production")
+if environment in {"production", "staging"} and not settings.FRONTEND_URL:
+    raise RuntimeError(f"FRONTEND_URL must be set in {environment}")
 
-if environment == "production" and settings.FRONTEND_URL:
+if environment in {"production", "staging"} and settings.FRONTEND_URL:
     frontend_origin = settings.FRONTEND_URL.strip()
     frontend_host = (frontend_origin.split("//", 1)[1] if "//" in frontend_origin else frontend_origin).split("/", 1)[0].strip()
     frontend_scheme = "https://" if frontend_origin.startswith("https://") else "http://"
@@ -183,6 +198,7 @@ app.include_router(plans.router,      prefix="/plans",      tags=["Plans"])
 app.include_router(billing.router,    prefix="/billing",    tags=["Billing"])
 app.include_router(admin.router,      prefix="/admin",      tags=["Admin"])
 app.include_router(contacts.router,   prefix="/contacts",   tags=["Contacts"])
+app.include_router(sandbox.router,    prefix="/sandbox",    tags=["Sandbox"])
 app.include_router(whatsapp.router,   prefix="/whatsapp",   tags=["WhatsApp"])
 
 @app.get("/")
@@ -191,4 +207,19 @@ async def root():
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    """Liveness + dependency check.
+
+    Always returns HTTP 200 so the DigitalOcean health check does not
+    restart-loop the service during a transient database outage; the
+    body reports "degraded" when MongoDB does not answer a fast ping,
+    so monitoring can alert on real readiness instead of a blind "ok".
+    """
+    db = get_db()
+    if db is None:
+        return {"status": "degraded", "database": "not_connected"}
+    try:
+        await asyncio.wait_for(db.command("ping"), timeout=2.0)
+    except Exception:
+        logger.warning("Health check: MongoDB ping failed", exc_info=True)
+        return {"status": "degraded", "database": "unreachable"}
+    return {"status": "ok", "database": "ok"}

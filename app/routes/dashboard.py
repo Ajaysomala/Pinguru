@@ -1,11 +1,24 @@
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from app.database import get_db
 from app.routes.auth import get_current_user
 from app.models.models import PlanType, get_plan_limits, get_plan_type
 
 router = APIRouter()
+
+
+def _iso_or_none(value):
+    """ISO-format datetimes; pass through legacy ISO strings; else None.
+
+    Stored dates are sometimes ISO strings (legacy docs); calling
+    .isoformat() on them 500s the endpoint.
+    """
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
 
 @router.get("/stats")
 async def get_stats(db=Depends(get_db), user=Depends(get_current_user)):
@@ -35,9 +48,7 @@ async def get_stats(db=Depends(get_db), user=Depends(get_current_user)):
 
     if premium_analytics_enabled:
         now = datetime.now(timezone.utc)
-        days_30_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        days_30_start = days_30_start.replace(day=1) if now.day == 1 else days_30_start
-        days_30_start = max(days_30_start, now - timedelta(days=30))
+        days_30_start = now - timedelta(days=30)
 
         recent_totals_pipeline = [
             {"$match": {"user_id": user_id, "sent_at": {"$gte": days_30_start}}},
@@ -114,21 +125,21 @@ async def get_stats(db=Depends(get_db), user=Depends(get_current_user)):
         "peak_hour_utc": peak_hour_utc,
         "busiest_weekday": busiest_weekday,
         "instagram_connected": bool(user.get("instagram_user_id")),
-        "ig_token_expires_at": user.get("ig_token_expires_at", "").isoformat() if user.get("ig_token_expires_at") else None,
+        "ig_token_expires_at": _iso_or_none(user.get("ig_token_expires_at")),
     }
 
 @router.get("/dm-logs")
-async def get_dm_logs(limit: int = Query(default=50, le=500), db=Depends(get_db), user=Depends(get_current_user)):
+async def get_dm_logs(limit: int = Query(default=50, ge=1, le=500), db=Depends(get_db), user=Depends(get_current_user)):
     logs = await db.dm_logs.find({"user_id": str(user["_id"])}).sort("sent_at", -1).limit(limit).to_list(limit)
     for log in logs:
         log["_id"] = str(log["_id"])
-        if "sent_at" in log: log["sent_at"] = log["sent_at"].isoformat()
+        if "sent_at" in log: log["sent_at"] = _iso_or_none(log["sent_at"])
     return {"logs": logs, "total": len(logs)}
 
 
 @router.get("/contacts")
 async def dashboard_contacts(
-    page: int = Query(1, ge=1),
+    page: int = Query(1, ge=1, le=10_000),
     limit: int = Query(20, ge=1, le=100),
     tag: str | None = Query(None),
     user=Depends(get_current_user),
@@ -151,10 +162,11 @@ async def dashboard_contact_stats(
 @router.get("/contacts/export")
 @router.get("/contacts/export-csv")
 async def dashboard_contacts_export(
+    request: Request,
     user=Depends(get_current_user),
     db=Depends(get_db),
 ):
     from app.routes.contacts import export_contacts_csv
-    return await export_contacts_csv(user=user, db=db)
+    return await export_contacts_csv(request=request, user=user, db=db)
 
 

@@ -475,6 +475,9 @@ def test_dev_simulator_endpoints_with_sample_payloads(monkeypatch):
     monkeypatch.setattr(main_module, "connect_db", _noop)
     monkeypatch.setattr(main_module, "disconnect_db", _noop)
     monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    # Dev simulator now requires sandbox mode (development + SANDBOX_MODE).
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True)
+    monkeypatch.setattr(settings, "DB_NAME", "pinguru_test")
 
     main_module.app.dependency_overrides[get_db] = lambda: mock_db
 
@@ -780,9 +783,9 @@ def test_find_user_for_ig_account_skips_expired_candidates(monkeypatch):
 
     matched_user = asyncio.run(_find_user_for_ig_account(db, "178414888888"))
 
-    assert matched_user is not None
-    assert matched_user["_id"] == user_active_id
-    assert matched_user["instagram_user_id"] == "178414888888"
+    # Unverified fallback removed: without Graph API proof, an unknown
+    # account id must not be mapped to any candidate tenant.
+    assert matched_user is None
 
 
 def test_end_to_end_new_user_workflow_triggers_automations(monkeypatch):

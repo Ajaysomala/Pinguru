@@ -1,9 +1,17 @@
+# =============================================================================
+# TEMPLATE ONLY — DO NOT DEPLOY AS-IS.
+# Every YOUR_* value below is a placeholder. Replace all of them with real
+# values in the DigitalOcean dashboard (or via doctl) before creating the
+# app; placeholder secrets either fail startup validation or, worse, would
+# be live credentials if deployed unchanged. Prefer setting secrets in the
+# DO dashboard over committing real values to this file.
+# =============================================================================
 name: pinguru-backend
 region: blr1
 services:
   - name: api
     github:
-      repo: Ajaysomala/pinguru
+      repo: Ajaysomala/Pinguru
       branch: main
       deploy_on_push: true
     build_command: pip install -r requirements.txt
@@ -17,18 +25,32 @@ services:
       - key: MONGODB_URI
         value: YOUR_MONGODB_ATLAS_URI
         type: SECRET
+      - key: DB_NAME
+        value: pinguru
       - key: META_APP_ID
-        value: "933347079475444"
+        value: YOUR_META_APP_ID
         type: SECRET
       - key: META_APP_SECRET
         value: YOUR_META_APP_SECRET
         type: SECRET
+      - key: IG_APP_ID
+        value: YOUR_IG_APP_ID
+        type: SECRET
+      - key: IG_APP_SECRET
+        value: YOUR_IG_APP_SECRET
+        type: SECRET
+      - key: INSTAGRAM_GRAPH_API_VERSION
+        value: v22.0
       - key: META_WEBHOOK_VERIFY_TOKEN
         value: YOUR_WEBHOOK_VERIFY_TOKEN
         type: SECRET
       - key: JWT_SECRET
         value: YOUR_RANDOM_JWT_SECRET
         type: SECRET
+      - key: JWT_ALGORITHM
+        value: HS256
+      - key: JWT_EXPIRE_MINUTES
+        value: "10080"
       - key: ENCRYPTION_KEY
         value: YOUR_FERNET_ENCRYPTION_KEY
         type: SECRET
@@ -44,7 +66,7 @@ services:
       - key: ADMIN_FRONTEND_URLS
         value: https://admin-pinguru.pages.dev
       - key: ADMIN_RECOVERY_EMAIL
-        value: jaydeveloper010@gmail.com
+        value: YOUR_ADMIN_RECOVERY_EMAIL
       - key: RAZORPAY_KEY_ID
         value: YOUR_RAZORPAY_KEY_ID
         type: SECRET
@@ -99,4 +121,9 @@ services:
       - key: ENVIRONMENT
         value: production
       - key: DISABLE_WEBHOOK_SIGNATURE
+        value: "false"
+      # Sandbox backdoors must stay OFF in production (boot fails otherwise).
+      - key: SANDBOX_MODE
+        value: "false"
+      - key: TRUST_PROXY_HEADERS
         value: "false"

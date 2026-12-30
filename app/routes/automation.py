@@ -2,7 +2,7 @@ import hashlib
 import re
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from app.database import get_db
 from app.models.models import (
     AutomationRuleCreate,
@@ -14,6 +14,7 @@ from app.models.models import (
     get_plan_type,
 )
 from app.routes.auth import get_current_user
+from app.security import limiter
 from app.services.instagram import InstagramService
 from bson import ObjectId
 
@@ -45,6 +46,8 @@ def _sanitize_and_validate_rule_payload(data: AutomationRuleCreate) -> tuple[str
     reply_message = _sanitize_text(data.resolved_reply_message)
     keywords = [_sanitize_text(k) for k in data.keywords if _sanitize_text(k)]
 
+    if not name:
+        raise HTTPException(status_code=422, detail="Rule name is required")
     if len(name) > 100:
         raise HTTPException(status_code=422, detail="Rule name must be 100 characters or fewer")
     if len(reply_message) > 1000:
@@ -154,6 +157,20 @@ def _comment_default_filter(trigger_type: str) -> str:
     return "all"
 
 
+def _safe_str(value) -> str | None:
+    """Strip strings; coerce legacy non-string values instead of crashing."""
+    if value is None:
+        return None
+    return str(value).strip() or None
+
+
+def _safe_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _serialize_rule(rule: dict) -> dict:
     trigger_type = _normalize_trigger_type(rule.get("trigger_type", TriggerType.KEYWORD.value))
     comment_target_type = _normalize_comment_target_type(rule.get("comment_target_type"))
@@ -165,18 +182,18 @@ def _serialize_rule(rule: dict) -> dict:
     if serialized["comment_target_type"] is None and trigger_type in {TriggerType.COMMENT.value, TriggerType.POST_COMMENT.value, TriggerType.REEL_COMMENT.value}:
         serialized["comment_target_type"] = CommentTargetType.ANY.value
     serialized["comment_media_filter"] = comment_media_filter if trigger_type in {TriggerType.COMMENT.value, TriggerType.POST_COMMENT.value, TriggerType.REEL_COMMENT.value} else "all"
-    serialized["comment_media_id"] = (rule.get("comment_media_id") or "").strip() or None
-    serialized["comment_media_permalink"] = (rule.get("comment_media_permalink") or "").strip() or None
-    serialized["comment_media_caption"] = (rule.get("comment_media_caption") or "").strip() or None
-    serialized["comment_media_type"] = (rule.get("comment_media_type") or "").strip() or None
-    serialized["dm_attachment_url"] = (rule.get("dm_attachment_url") or "").strip() or None
-    serialized["dm_attachment_type"] = (rule.get("dm_attachment_type") or "").strip() or None
+    serialized["comment_media_id"] = _safe_str(rule.get("comment_media_id"))
+    serialized["comment_media_permalink"] = _safe_str(rule.get("comment_media_permalink"))
+    serialized["comment_media_caption"] = _safe_str(rule.get("comment_media_caption"))
+    serialized["comment_media_type"] = _safe_str(rule.get("comment_media_type"))
+    serialized["dm_attachment_url"] = _safe_str(rule.get("dm_attachment_url"))
+    serialized["dm_attachment_type"] = _safe_str(rule.get("dm_attachment_type"))
     serialized["attachment_url_hash"] = rule.get("attachment_url_hash")
     val_at = rule.get("attachment_validated_at")
     serialized["attachment_validated_at"] = val_at.isoformat() if hasattr(val_at, "isoformat") else val_at
     serialized["any_comment_keyword"] = bool(rule.get("any_comment_keyword", True))
     serialized["public_comment_reply_enabled"] = bool(rule.get("public_comment_reply_enabled", False))
-    serialized["public_comment_reply_template"] = (rule.get("public_comment_reply_template") or "").strip() or None
+    serialized["public_comment_reply_template"] = _safe_str(rule.get("public_comment_reply_template"))
 
     # Rotating comment templates
     templates = list(rule.get("public_comment_reply_templates") or [])
@@ -189,24 +206,24 @@ def _serialize_rule(rule: dict) -> dict:
 
     # Lead capture & delay
     serialized["capture_email_enabled"] = bool(rule.get("capture_email_enabled", False))
-    serialized["email_capture_prompt"] = (rule.get("email_capture_prompt") or "").strip() or None
-    serialized["email_capture_success_message"] = (rule.get("email_capture_success_message") or "").strip() or None
+    serialized["email_capture_prompt"] = _safe_str(rule.get("email_capture_prompt"))
+    serialized["email_capture_success_message"] = _safe_str(rule.get("email_capture_success_message"))
     serialized["capture_phone_enabled"] = bool(rule.get("capture_phone_enabled", False))
-    serialized["capture_phone_prompt"] = (rule.get("capture_phone_prompt") or "").strip() or None
-    serialized["capture_phone_success_message"] = (rule.get("capture_phone_success_message") or "").strip() or None
+    serialized["capture_phone_prompt"] = _safe_str(rule.get("capture_phone_prompt"))
+    serialized["capture_phone_success_message"] = _safe_str(rule.get("capture_phone_success_message"))
     serialized["add_contact_tags"] = list(rule.get("add_contact_tags") or [])
-    serialized["comment_cooldown_hours"] = int(rule.get("comment_cooldown_hours") if rule.get("comment_cooldown_hours") is not None else 24)
-    serialized["reply_delay_seconds"] = int(rule.get("reply_delay_seconds") or 0)
+    serialized["comment_cooldown_hours"] = _safe_int(rule.get("comment_cooldown_hours"), 24)
+    serialized["reply_delay_seconds"] = _safe_int(rule.get("reply_delay_seconds"), 0)
 
     serialized["ask_follow_before_dm"] = bool(rule.get("ask_follow_before_dm", False))
     serialized["send_follow_up_message"] = bool(rule.get("send_follow_up_message", False))
 
     # Funnel analytics
-    triggers = int(rule.get("triggers_count") or 0)
-    sent = int(rule.get("sent_count") or 0)
-    unlocked = int(rule.get("follow_gate_completed_count") or 0)
-    emails = int(rule.get("email_captured_count") or 0)
-    phones = int(rule.get("phone_captured_count") or 0)
+    triggers = _safe_int(rule.get("triggers_count"), 0)
+    sent = _safe_int(rule.get("sent_count"), 0)
+    unlocked = _safe_int(rule.get("follow_gate_completed_count"), 0)
+    emails = _safe_int(rule.get("email_captured_count"), 0)
+    phones = _safe_int(rule.get("phone_captured_count"), 0)
     base = max(triggers, sent, 1)
     serialized["analytics"] = {
         "triggers": triggers,
@@ -265,7 +282,8 @@ def _sanitize_comment_templates(templates: list[str] | None, single: str | None)
 
 
 @router.post("/rules")
-async def create_rule(data: AutomationRuleCreate, db=Depends(get_db), user=Depends(get_current_user)):
+@limiter.limit("30/minute")
+async def create_rule(request: Request, data: AutomationRuleCreate, db=Depends(get_db), user=Depends(get_current_user)):
     user_plan = get_plan_type(user.get("plan", PlanType.Free))
     plan_limits = get_plan_limits(user_plan)
     match_mode = _resolve_match_mode_for_plan(user_plan, data.match_mode)
@@ -361,6 +379,9 @@ async def create_rule(data: AutomationRuleCreate, db=Depends(get_db), user=Depen
     _require_comment_starter_or_pro_features(user_plan, bool(dm_buttons), "Interactive DM buttons")
     _reject_follow_up_feature(bool(data.send_follow_up_message))
 
+    if trigger_type == TriggerType.KEYWORD.value and len(keywords) == 0:
+        raise HTTPException(status_code=422, detail="Add at least one keyword for a keyword-triggered rule")
+
     if is_comment_rule and not any_comment_keyword and len(keywords) == 0:
         raise HTTPException(status_code=422, detail="Add at least one keyword or enable any_comment_keyword")
 
@@ -453,7 +474,8 @@ async def toggle_rule(rule_id: str, db=Depends(get_db), user=Depends(get_current
 
 
 @router.put("/rules/{rule_id}")
-async def update_rule(rule_id: str, data: AutomationRuleCreate, db=Depends(get_db), user=Depends(get_current_user)):
+@limiter.limit("30/minute")
+async def update_rule(request: Request, rule_id: str, data: AutomationRuleCreate, db=Depends(get_db), user=Depends(get_current_user)):
     if not ObjectId.is_valid(rule_id):
         raise HTTPException(status_code=400, detail="Invalid rule ID")
     rule_object_id = ObjectId(rule_id)
@@ -568,6 +590,9 @@ async def update_rule(rule_id: str, data: AutomationRuleCreate, db=Depends(get_d
     _require_comment_starter_or_pro_features(user_plan, ask_follow_before_dm, "Follow-before-DM automation")
     _require_comment_starter_or_pro_features(user_plan, bool(dm_buttons), "Interactive DM buttons")
     _reject_follow_up_feature(bool(data.send_follow_up_message))
+
+    if trigger_type == TriggerType.KEYWORD.value and len(keywords) == 0:
+        raise HTTPException(status_code=422, detail="Add at least one keyword for a keyword-triggered rule")
 
     if is_comment_rule and not any_comment_keyword and len(keywords) == 0:
         raise HTTPException(status_code=422, detail="Add at least one keyword or enable any_comment_keyword")

@@ -1,15 +1,34 @@
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from app.database import get_db
 from app.routes.auth import get_current_user
 from app.models.models import get_plan_limits
+from app.security import limiter
 
 router = APIRouter()
+
+# Hard cap for a single CSV export; protects the small production
+# instance from unbounded in-memory exports.
+EXPORT_MAX_ROWS = 50_000
+
+
+def _csv_safe(value) -> str:
+    """Neutralize spreadsheet formula injection in exported cells.
+
+    Contact fields (display name, username, captured email/phone, tags)
+    are attacker-influenced; a value starting with =, +, -, @, tab or CR
+    can execute as a formula/DDE payload when the creator opens the
+    export in Excel/Sheets. Prefix such values with a single quote.
+    """
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
 
 
 @router.get("")
 async def list_contacts(
-    page: int = Query(1, ge=1),
+    page: int = Query(1, ge=1, le=10_000),
     limit: int = Query(20, ge=1, le=100),
     tag: str | None = Query(None),
     user=Depends(get_current_user),
@@ -53,7 +72,9 @@ async def contact_stats(
 
 @router.get("/export")
 @router.get("/export-csv")
+@limiter.limit("5/hour")
 async def export_contacts_csv(
+    request: Request,
     user=Depends(get_current_user),
     db=Depends(get_db),
 ):
@@ -62,7 +83,11 @@ async def export_contacts_csv(
     from fastapi.responses import StreamingResponse
 
     user_id = str(user["_id"])
-    cursor = db.contacts.find({"user_id": user_id}).sort("last_seen_at", -1)
+    cursor = (
+        db.contacts.find({"user_id": user_id})
+        .sort("last_seen_at", -1)
+        .limit(EXPORT_MAX_ROWS)
+    )
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -96,11 +121,11 @@ async def export_contacts_csv(
         tags_str = ", ".join(c.get("tags") or [])
 
         writer.writerow([
-            c.get("ig_username") or "",
-            c.get("display_name") or "",
-            c.get("captured_email") or "",
-            c.get("captured_phone") or "",
-            tags_str,
+            _csv_safe(c.get("ig_username") or ""),
+            _csv_safe(c.get("display_name") or ""),
+            _csv_safe(c.get("captured_email") or ""),
+            _csv_safe(c.get("captured_phone") or ""),
+            _csv_safe(tags_str),
             window_active,
             captured_at_str,
             phone_captured_at_str,

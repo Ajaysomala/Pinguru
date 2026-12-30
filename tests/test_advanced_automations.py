@@ -17,6 +17,12 @@ from app.routes.automation import create_rule, update_rule
 import app.main as main_module
 
 
+
+def _audit_req():
+    from starlette.requests import Request as _Request
+    return _Request({"type": "http", "method": "POST", "path": "/automation/rules",
+                     "headers": [], "client": ("127.0.0.1", 12345)})
+
 @pytest.fixture
 def client(monkeypatch):
     async def _noop():
@@ -57,7 +63,7 @@ def test_comment_templates_rotation_and_serialization():
         public_comment_reply_templates=templates,
     )
 
-    res = asyncio.run(create_rule(data=payload, db=db, user=pro_user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=pro_user))
     rule = res["rule"]
     assert rule["public_comment_reply_enabled"] is True
     assert rule["public_comment_reply_templates"] == templates
@@ -91,7 +97,7 @@ def test_dm_buttons_validation_and_serialization():
         reply_delay_seconds=3,
     )
 
-    res = asyncio.run(create_rule(data=payload, db=db, user=starter_user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=starter_user))
     rule = res["rule"]
     assert len(rule["dm_buttons"]) == 2
     assert rule["dm_buttons"][0]["title"] == "Visit Site"
@@ -115,7 +121,7 @@ def test_dm_buttons_reject_invalid_url_and_long_title():
         dm_buttons=[RuleButton(type="web_url", title="Test", url="http://insecure.com")],
     )
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(create_rule(data=bad_url_payload, db=db, user=starter_user))
+        asyncio.run(create_rule(request=_audit_req(), data=bad_url_payload, db=db, user=starter_user))
     assert exc.value.status_code == 422
     assert "https" in exc.value.detail.lower()
 
@@ -128,7 +134,7 @@ def test_dm_buttons_reject_invalid_url_and_long_title():
         dm_buttons=[RuleButton(type="web_url", title="This title is way too long for Meta", url="https://pinguru.ai")],
     )
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(create_rule(data=long_title_payload, db=db, user=starter_user))
+        asyncio.run(create_rule(request=_audit_req(), data=long_title_payload, db=db, user=starter_user))
     assert exc.value.status_code == 422
     assert "20 characters" in exc.value.detail.lower()
 
@@ -153,7 +159,7 @@ def test_in_dm_email_capture_plan_gating():
 
     # Free user must be rejected with 403
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(create_rule(data=payload, db=db, user=free_user))
+        asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=free_user))
     assert exc.value.status_code == 403
     assert "starter and pro" in exc.value.detail.lower()
 
@@ -166,7 +172,7 @@ def test_in_dm_email_capture_plan_gating():
             inserted_docs.append(doc)
             return SimpleNamespace(inserted_id=doc["_id"])
 
-    res = asyncio.run(create_rule(data=payload, db=SimpleNamespace(automation_rules=_FakeRulesInsert()), user=starter_user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=payload, db=SimpleNamespace(automation_rules=_FakeRulesInsert()), user=starter_user))
     rule = res["rule"]
     assert rule["capture_email_enabled"] is True
     assert rule["email_capture_prompt"] == "Drop your email to get the PDF: 📩"
@@ -221,6 +227,7 @@ def test_contacts_csv_export():
         def find(self, q):
             class _FakeCursor:
                 def sort(self, *a, **kw): return self
+                def limit(self, *a, **kw): return self
                 def __aiter__(self):
                     self._items = iter(sample_contacts)
                     return self
@@ -232,7 +239,10 @@ def test_contacts_csv_export():
             return _FakeCursor()
 
     db = SimpleNamespace(contacts=_FakeContacts())
-    resp = asyncio.run(export_contacts_csv(user=fake_user, db=db))
+    from starlette.requests import Request as _Request
+    _req = _Request({"type": "http", "method": "GET", "path": "/contacts/export",
+                     "headers": [], "client": ("127.0.0.1", 12345)})
+    resp = asyncio.run(export_contacts_csv(request=_req, user=fake_user, db=db))
     assert resp.media_type == "text/csv"
     assert "Content-Disposition" in resp.headers
     assert "contacts_" in resp.headers["Content-Disposition"]
@@ -271,12 +281,12 @@ def test_in_dm_phone_capture_plan_gating():
 
     # Free user should be rejected (403)
     with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(create_rule(data=payload, db=db, user=free_user))
+        asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=free_user))
     assert exc_info.value.status_code == 403
     assert "In-DM phone capture" in exc_info.value.detail
 
     # Starter user should succeed
-    res = asyncio.run(create_rule(data=payload, db=db, user=starter_user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=starter_user))
     rule = res["rule"]
     assert rule["capture_phone_enabled"] is True
     assert rule["capture_phone_prompt"] == "What is your WhatsApp number? 📱"
@@ -304,12 +314,12 @@ def test_contact_tagging_plan_gating_and_serialization():
 
     # Free user should be rejected
     with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(create_rule(data=payload, db=db, user=free_user))
+        asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=free_user))
     assert exc_info.value.status_code == 403
     assert "Contact tagging" in exc_info.value.detail
 
     # Starter user should succeed
-    res = asyncio.run(create_rule(data=payload, db=db, user=starter_user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=starter_user))
     rule = res["rule"]
     assert rule["add_contact_tags"] == ["vip", "ebook_lead"]
 
@@ -334,7 +344,7 @@ def test_comment_anti_spam_cooldown_validation():
         comment_cooldown_hours=200,
     )
     with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(create_rule(data=bad_payload, db=db, user=pro_user))
+        asyncio.run(create_rule(request=_audit_req(), data=bad_payload, db=db, user=pro_user))
     assert exc_info.value.status_code == 422
 
     # Valid cooldown (48 hours)
@@ -345,7 +355,7 @@ def test_comment_anti_spam_cooldown_validation():
         reply_message="test",
         comment_cooldown_hours=48,
     )
-    res = asyncio.run(create_rule(data=valid_payload, db=db, user=pro_user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=valid_payload, db=db, user=pro_user))
     assert res["rule"]["comment_cooldown_hours"] == 48
 
 
@@ -397,7 +407,7 @@ def test_story_mention_trigger_creation():
         trigger_type=TriggerType.STORY_MENTION,
         reply_message="Thanks for mentioning us in your story! 🌟",
     )
-    res = asyncio.run(create_rule(data=payload, db=db, user=starter_user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=starter_user))
     rule = res["rule"]
     assert rule["trigger_type"] == TriggerType.STORY_MENTION.value
     assert "mentioning us in your story" in rule["reply_message"]
@@ -432,6 +442,7 @@ def test_contact_is_window_active_calculation():
         def find(self, _q):
             class _FakeCursor:
                 def sort(self, *a, **kw): return self
+                def limit(self, *a, **kw): return self
                 def skip(self, *a, **kw): return self
                 def limit(self, *a, **kw): return self
                 def __aiter__(self):
