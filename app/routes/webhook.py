@@ -15,6 +15,9 @@ from app.config import sandbox_active, settings
 from app.database import get_db
 from app.models.models import PlanType, TriggerType, get_plan_limits, get_plan_type
 from app.services.instagram import InstagramService, is_permanent_meta_auth_error
+from app.services.language_matching import matched_keyword as _multilingual_matched_keyword
+from app.services.language_matching import multilingual_keyword_match
+from app.services.whatsapp import normalize_phone as _normalize_whatsapp_phone
 from bson import ObjectId
 
 router = APIRouter()
@@ -46,66 +49,12 @@ def _normalize_text(value: str) -> str:
 
 
 def hinglish_keyword_match(message: str, keywords: list[str]) -> bool:
-    message_clean = _normalize_text(message)
-    if not message_clean or not keywords:
-        return False
+    """Backward-compatible alias.
 
-    variants_by_root = {
-        "link": [
-            "link do",
-            "bhai link",
-            "link bhejo",
-            "link chahiye",
-            "send link",
-            "link please",
-            "link dena",
-            "link de",
-            "lnk",
-        ],
-        "price": [
-            "price btao",
-            "kitna hai",
-            "rate kya hai",
-            "cost kya hai",
-            "kitne ka",
-        ],
-        "join": [
-            "join karna",
-            "join kaise",
-            "kaise join",
-            "join krna",
-            "join chahiye",
-        ],
-    }
-
-    phrase_candidates: set[str] = set()
-    root_candidates: set[str] = set()
-
-    for keyword in keywords:
-        normalized_keyword = _normalize_text(keyword)
-        if not normalized_keyword:
-            continue
-
-        phrase_candidates.add(normalized_keyword)
-        for token in normalized_keyword.split():
-            if len(token) >= 3:
-                root_candidates.add(token)
-
-        for root, variants in variants_by_root.items():
-            if root in normalized_keyword or normalized_keyword in root:
-                root_candidates.add(root)
-                phrase_candidates.update(_normalize_text(v) for v in variants)
-
-    for phrase in phrase_candidates:
-        if phrase and phrase in message_clean:
-            return True
-
-    message_tokens = message_clean.split()
-    for root in root_candidates:
-        if any(token.startswith(root) or root.startswith(token) for token in message_tokens):
-            return True
-
-    return False
+    The original Hinglish-only matcher now delegates to the multilingual
+    matcher (Telugu, Tamil, Kannada, Malayalam, Hindi/Hinglish, English).
+    """
+    return multilingual_keyword_match(message, keywords)
 
 
 def _evaluate_keyword_match(
@@ -120,9 +69,9 @@ def _evaluate_keyword_match(
     cleaned_msg = message_text.strip().lower()
     norm_mode = (match_mode or "contains").strip().lower()
 
-    if norm_mode == "hinglish" and user_plan == PlanType.Pro:
-        if hinglish_keyword_match(cleaned_msg, keywords):
-            matched_kw = next((kw for kw in keywords if kw.lower() in cleaned_msg), (keywords[0] if keywords else ""))
+    if norm_mode in {"hinglish", "multilingual"} and user_plan == PlanType.Pro:
+        matched_kw = _multilingual_matched_keyword(message_text, keywords)
+        if matched_kw:
             return True, matched_kw
         return False, ""
 
@@ -1719,6 +1668,11 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
                         "phone_capture_status": "captured",
                         "captured_phone": captured_phone,
                         "phone_captured_at": now,
+                        # The lead shared their number in reply to the capture
+                        # prompt, so they are opted in for WhatsApp handoff.
+                        "whatsapp_number": _normalize_whatsapp_phone(captured_phone),
+                        "whatsapp_opt_in": True,
+                        "whatsapp_handoff_status": "ready",
                     }
                 },
             )
