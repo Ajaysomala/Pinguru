@@ -45,10 +45,10 @@ class CommentMediaFilterType(str, Enum):
     ALL = "all"
 
 class RuleButton(BaseModel):
-    type: str = "web_url"  # "web_url" or "postback"
-    title: str
-    url: Optional[str] = None
-    payload: Optional[str] = None
+    type: str = Field("web_url", max_length=32)  # "web_url" or "postback"
+    title: str = Field(..., max_length=100)
+    url: Optional[str] = Field(None, max_length=2048)
+    payload: Optional[str] = Field(None, max_length=1000)
 
 # ── Contact ───────────────────────────────────────────────────────────────────
 
@@ -171,25 +171,25 @@ class AutomationRule(BaseModel):
     reply_message: str
     comment_target_type: Optional[CommentTargetType] = None
     comment_media_filter: CommentMediaFilterType = CommentMediaFilterType.ALL
-    comment_media_id: Optional[str] = None
-    comment_media_permalink: Optional[str] = None
-    comment_media_caption: Optional[str] = None
-    comment_media_type: Optional[str] = None
-    dm_attachment_url: Optional[str] = None
-    dm_attachment_type: Optional[str] = None
+    comment_media_id: Optional[str] = Field(None, max_length=200)
+    comment_media_permalink: Optional[str] = Field(None, max_length=2048)
+    comment_media_caption: Optional[str] = Field(None, max_length=4000)
+    comment_media_type: Optional[str] = Field(None, max_length=64)
+    dm_attachment_url: Optional[str] = Field(None, max_length=2048)
+    dm_attachment_type: Optional[str] = Field(None, max_length=64)
     attachment_validated_at: Optional[datetime] = None
     attachment_url_hash: Optional[str] = None
     any_comment_keyword: bool = True
     public_comment_reply_enabled: bool = False
-    public_comment_reply_template: Optional[str] = None
+    public_comment_reply_template: Optional[str] = Field(None, max_length=1000)
     public_comment_reply_templates: List[str] = []
     dm_buttons: List[RuleButton] = []
     capture_email_enabled: bool = False
-    email_capture_prompt: Optional[str] = None
-    email_capture_success_message: Optional[str] = None
+    email_capture_prompt: Optional[str] = Field(None, max_length=1000)
+    email_capture_success_message: Optional[str] = Field(None, max_length=1000)
     capture_phone_enabled: bool = False
-    capture_phone_prompt: Optional[str] = None
-    capture_phone_success_message: Optional[str] = None
+    capture_phone_prompt: Optional[str] = Field(None, max_length=1000)
+    capture_phone_success_message: Optional[str] = Field(None, max_length=1000)
     add_contact_tags: List[str] = []
     comment_cooldown_hours: int = 24
     reply_delay_seconds: int = 0
@@ -204,12 +204,14 @@ class AutomationRule(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class AutomationRuleCreate(BaseModel):
-    name: str
+    # Length/item caps bound request size and stored documents; the route
+    # layer applies stricter plan/business validation on top of these.
+    name: str = Field(..., max_length=200)
     trigger_type: TriggerType
-    keywords: List[str] = []
-    match_mode: str = "contains"
-    reply_message: Optional[str] = None       # legacy field name
-    response_template: Optional[str] = None   # frontend field name
+    keywords: List[str] = Field(default_factory=list, max_length=50)
+    match_mode: str = Field("contains", max_length=32)
+    reply_message: Optional[str] = Field(None, max_length=4000)       # legacy field name
+    response_template: Optional[str] = Field(None, max_length=4000)   # frontend field name
 
     @property
     def resolved_reply_message(self) -> str:
@@ -217,26 +219,26 @@ class AutomationRuleCreate(BaseModel):
         return (self.response_template or self.reply_message or "").strip()
     comment_target_type: Optional[CommentTargetType] = None
     comment_media_filter: Optional[CommentMediaFilterType] = None
-    comment_media_id: Optional[str] = None
-    comment_media_permalink: Optional[str] = None
-    comment_media_caption: Optional[str] = None
-    comment_media_type: Optional[str] = None
-    dm_attachment_url: Optional[str] = None
-    dm_attachment_type: Optional[str] = None
+    comment_media_id: Optional[str] = Field(None, max_length=200)
+    comment_media_permalink: Optional[str] = Field(None, max_length=2048)
+    comment_media_caption: Optional[str] = Field(None, max_length=4000)
+    comment_media_type: Optional[str] = Field(None, max_length=64)
+    dm_attachment_url: Optional[str] = Field(None, max_length=2048)
+    dm_attachment_type: Optional[str] = Field(None, max_length=64)
     any_comment_keyword: Optional[bool] = None
     public_comment_reply_enabled: Optional[bool] = None
-    public_comment_reply_template: Optional[str] = None
-    public_comment_reply_templates: Optional[List[str]] = None
-    dm_buttons: Optional[List[RuleButton]] = None
+    public_comment_reply_template: Optional[str] = Field(None, max_length=1000)
+    public_comment_reply_templates: Optional[List[str]] = Field(None, max_length=20)
+    dm_buttons: Optional[List[RuleButton]] = Field(None, max_length=10)
     capture_email_enabled: Optional[bool] = None
-    email_capture_prompt: Optional[str] = None
-    email_capture_success_message: Optional[str] = None
+    email_capture_prompt: Optional[str] = Field(None, max_length=1000)
+    email_capture_success_message: Optional[str] = Field(None, max_length=1000)
     capture_phone_enabled: Optional[bool] = None
-    capture_phone_prompt: Optional[str] = None
-    capture_phone_success_message: Optional[str] = None
-    add_contact_tags: Optional[List[str]] = None
-    comment_cooldown_hours: Optional[int] = None
-    reply_delay_seconds: Optional[int] = None
+    capture_phone_prompt: Optional[str] = Field(None, max_length=1000)
+    capture_phone_success_message: Optional[str] = Field(None, max_length=1000)
+    add_contact_tags: Optional[List[str]] = Field(None, max_length=50)
+    comment_cooldown_hours: Optional[int] = Field(None, ge=0, le=8760)
+    reply_delay_seconds: Optional[int] = Field(None, ge=0, le=86400)
     ask_follow_before_dm: Optional[bool] = None
     send_follow_up_message: Optional[bool] = None
 

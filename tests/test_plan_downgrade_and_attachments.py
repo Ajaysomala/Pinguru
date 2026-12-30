@@ -27,6 +27,12 @@ from app.routes.webhook import (
 from app.services.instagram import InstagramService
 
 
+
+def _audit_req():
+    from starlette.requests import Request as _Request
+    return _Request({"type": "http", "method": "POST", "path": "/automation/rules",
+                     "headers": [], "client": ("127.0.0.1", 12345)})
+
 def _mock_public_example_resolution(monkeypatch):
     def getaddrinfo(hostname, port, family=0, type=0, proto=0, flags=0):
         if hostname == "example.com":
@@ -214,7 +220,7 @@ def test_inactive_rules_do_not_count_toward_rule_limit(monkeypatch):
     )
 
     # Creating should succeed because active_count == 0 < 5
-    res = asyncio.run(create_rule(data=payload, db=db, user=free_user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=free_user))
     assert res["rule"]["name"] == "Active Rule 1"
     assert res["rule"]["is_active"] is True
 
@@ -303,7 +309,7 @@ def test_create_rule_attachment_allowed_for_pro(monkeypatch, trigger):
         dm_attachment_type="image",
     )
 
-    res = asyncio.run(create_rule(data=payload, db=db, user=pro_user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=pro_user))
     assert res["rule"]["dm_attachment_url"] == "https://cdn.pinguru.ai/images/promo.jpg"
     assert res["rule"]["dm_attachment_type"] == "image"
 
@@ -323,7 +329,7 @@ def test_free_user_cannot_create_rule_with_attachment(monkeypatch):
     )
 
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(create_rule(data=payload, db=db, user=free_user))
+        asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=free_user))
     assert exc.value.status_code == 403
     assert "DM image attachments is available on the Pro plan only" in exc.value.detail
 
@@ -616,7 +622,7 @@ def test_put_edit_on_downgrade_strips_pro_features_without_403():
         public_comment_reply_template="Check your DMs!",
     )
 
-    res = asyncio.run(update_rule(rule_id=str(rule_id), data=payload, db=db, user=downgraded_user))
+    res = asyncio.run(update_rule(request=_audit_req(), rule_id=str(rule_id), data=payload, db=db, user=downgraded_user))
     assert res["updated"] is True
     rule = res["rule"]
 
@@ -648,7 +654,7 @@ def test_create_rule_returns_warning_on_hinglish_downgrade():
         reply_message="Haan bhai!",
     )
 
-    res = asyncio.run(create_rule(data=payload, db=db, user=free_user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=free_user))
     assert res["rule"]["match_mode"] == "contains"
     assert "warning" in res
     assert "Hinglish keyword matching is available on the Pro plan only" in res["warning"]
@@ -950,7 +956,7 @@ def test_cap_total_rules_at_50_regardless_of_is_active():
     )
 
     with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(create_rule(data=payload, db=db, user=user))
+        asyncio.run(create_rule(request=_audit_req(), data=payload, db=db, user=user))
 
     assert exc_info.value.status_code == 403
     assert "50 total rules" in exc_info.value.detail.lower()

@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 import hmac
 import asyncio
 from app.config import settings, validate_startup_config
-from app.database import connect_db, disconnect_db
+from app.database import connect_db, disconnect_db, get_db
 from app.routes import webhook, auth, automation, dashboard, plans, admin, contacts, billing
 from app.services.token_refresh import token_refresh_background_loop
 from app.security import limiter
@@ -26,6 +26,10 @@ CSRF_EXEMPT_PATHS = {
 }
 PRE_AUTH_USER_PATHS = {
     "/auth/login",
+    "/auth/register",
+    "/auth/verify-email",
+    "/auth/resend-otp",
+    "/auth/google/callback",
     "/auth/forgot-password/request",
     "/auth/forgot-password/reset",
 }
@@ -66,6 +70,12 @@ app = FastAPI(
 app.state.limiter = limiter
 
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request, exc):
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
 @app.exception_handler(RateLimitExceeded)
 async def rate_limit_handler(request, exc):
     return JSONResponse(status_code=429, content={"detail": "Too many requests, slow down"})
@@ -96,7 +106,9 @@ async def add_security_headers(request, call_next):
 
         if (has_user_cookie or has_admin_cookie) and path not in CSRF_EXEMPT_PATHS and not is_pre_auth_user_route and not is_pre_auth_admin_route:
             csrf_header = request.headers.get("X-CSRF-Token") or ""
-            csrf_cookie_name = "pg_admin_csrf" if has_admin_cookie else "pg_csrf"
+            # Choose by route, not cookie presence: a browser holding
+            # both cookies must use the user CSRF cookie on user routes.
+            csrf_cookie_name = "pg_admin_csrf" if path.startswith("/admin") else "pg_csrf"
             csrf_cookie = request.cookies.get(csrf_cookie_name) or ""
             if not csrf_header or not csrf_cookie or not hmac.compare_digest(csrf_header, csrf_cookie):
                 return JSONResponse(status_code=403, content={"detail": "Invalid CSRF token"})
@@ -190,4 +202,19 @@ async def root():
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    """Liveness + dependency check.
+
+    Always returns HTTP 200 so the DigitalOcean health check does not
+    restart-loop the service during a transient database outage; the
+    body reports "degraded" when MongoDB does not answer a fast ping,
+    so monitoring can alert on real readiness instead of a blind "ok".
+    """
+    db = get_db()
+    if db is None:
+        return {"status": "degraded", "database": "not_connected"}
+    try:
+        await asyncio.wait_for(db.command("ping"), timeout=2.0)
+    except Exception:
+        logger.warning("Health check: MongoDB ping failed", exc_info=True)
+        return {"status": "degraded", "database": "unreachable"}
+    return {"status": "ok", "database": "ok"}

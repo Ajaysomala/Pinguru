@@ -1,4 +1,5 @@
 import asyncio
+import html as _html
 import logging
 import smtplib
 from email.mime.multipart import MIMEMultipart
@@ -17,7 +18,7 @@ def _otp_html(otp: str) -> str:
       <h2 style='margin: 0 0 10px; color: #6d28d9;'>PinGuru Email Verification</h2>
       <p style='margin: 0 0 14px; color: #111827;'>Your one-time verification code is:</p>
       <div style='font-size: 36px; letter-spacing: 8px; font-weight: 700; color: #4f46e5; margin: 8px 0 16px;'>
-        {otp}
+        {_html.escape(str(otp))}
       </div>
       <p style='margin: 0; color: #6b7280; font-size: 14px;'>
         This code expires in 5 minutes. Do not share this code with anyone.
@@ -32,7 +33,7 @@ def _password_reset_html(reset_url: str) -> str:
       <h2 style='margin: 0 0 10px; color: #6d28d9;'>Reset your PinGuru password</h2>
       <p style='margin: 0 0 18px; color: #111827;'>Use the button below to create a new password. This link expires in 30 minutes.</p>
       <p style='margin: 0 0 18px;'>
-        <a href='{reset_url}' style='display:inline-block; background:#4f46e5; color:#fff; text-decoration:none; padding:12px 18px; border-radius:10px; font-weight:600;'>Reset password</a>
+        <a href='{_html.escape(str(reset_url), quote=True)}' style='display:inline-block; background:#4f46e5; color:#fff; text-decoration:none; padding:12px 18px; border-radius:10px; font-weight:600;'>Reset password</a>
       </p>
       <p style='margin: 0; color: #6b7280; font-size: 14px;'>If you did not request this change, you can ignore this email.</p>
     </div>
@@ -81,10 +82,15 @@ def _send_via_smtp_sync(to_email: str, otp: str) -> bool:
     message["Subject"] = "Verify your PinGuru account"
     message["From"] = settings.OTP_FROM_EMAIL.strip() or smtp_email
     message["To"] = to_email
+    message.attach(MIMEText(
+        f"Your PinGuru verification code is: {otp}\n"
+        "This code expires in 5 minutes. Do not share this code with anyone.",
+        "plain",
+    ))
     message.attach(MIMEText(_otp_html(otp), "html"))
 
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
             server.login(smtp_email, smtp_password)
             server.sendmail(message["From"], [to_email], message.as_string())
         return True
@@ -114,7 +120,7 @@ def _send_via_smtp_html_sync(to_email: str, subject: str, html: str) -> bool:
     message.attach(MIMEText(html, "html"))
 
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
             server.login(smtp_email, smtp_password)
             server.sendmail(message["From"], [to_email], message.as_string())
         return True
@@ -133,7 +139,7 @@ async def send_password_reset_email(to_email: str, reset_url: str) -> bool:
 
 
 def _subscription_expired_html(plan: str) -> str:
-    plan_display = plan.capitalize()
+    plan_display = _html.escape(str(plan).capitalize())
     return f"""
     <div style='font-family: Inter, Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 28px;'>
       <h2 style='margin: 0 0 10px; color: #6d28d9;'>Your PinGuru {plan_display} plan has ended</h2>

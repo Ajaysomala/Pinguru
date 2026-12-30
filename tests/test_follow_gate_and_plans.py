@@ -22,6 +22,12 @@ from app.services.instagram import InstagramService
 
 # ── Test 1: Plan Resolution & UserInDB Model ──────────────────────────────────
 
+
+def _audit_req():
+    from starlette.requests import Request as _Request
+    return _Request({"type": "http", "method": "POST", "path": "/automation/rules",
+                     "headers": [], "client": ("127.0.0.1", 12345)})
+
 def test_get_plan_type_case_insensitivity():
     assert get_plan_type("Starter") == PlanType.Starter
     assert get_plan_type("starter") == PlanType.Starter
@@ -88,7 +94,7 @@ def test_starter_can_enable_ask_follow_on_keyword_rule():
         ask_follow_before_dm=True,
     )
 
-    res = asyncio.run(create_rule(payload, db=fake_db, user=user))
+    res = asyncio.run(create_rule(request=_audit_req(), data=payload, db=fake_db, user=user))
 
     assert res["rule"]["ask_follow_before_dm"] is True
     assert fake_db.automation_rules.inserted_docs[0]["ask_follow_before_dm"] is True
@@ -106,7 +112,7 @@ def test_free_user_cannot_enable_ask_follow_on_keyword_rule():
     )
 
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(create_rule(payload, db=fake_db, user=user))
+        asyncio.run(create_rule(request=_audit_req(), data=payload, db=fake_db, user=user))
 
     assert exc.value.status_code == 403
     assert "available on Starter and Pro plans only" in exc.value.detail
@@ -134,7 +140,7 @@ def test_starter_can_update_keyword_rule_with_ask_follow():
         ask_follow_before_dm=True,
     )
 
-    res = asyncio.run(update_rule(str(rule_id), payload, db=fake_db, user=user))
+    res = asyncio.run(update_rule(request=_audit_req(), rule_id=str(rule_id), data=payload, db=fake_db, user=user))
 
     assert res["updated"] is True
     # Verify update query contained ask_follow_before_dm: True

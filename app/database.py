@@ -12,12 +12,19 @@ class Database:
 db_instance = Database()
 
 async def _safe_create_index(collection, keys, **kwargs):
-    """Safely create an index on a MongoDB collection, wrapping in try/except and logging any error."""
+    """Create an index, logging failures.
+
+    Unique-index failures are re-raised: silently missing a unique index
+    (users.email, contacts pair) lets duplicate accounts/contacts
+    accumulate undetected, which is worse than failing startup loudly.
+    """
     try:
         return await collection.create_index(keys, **kwargs)
     except Exception as exc:
         col_name = getattr(collection, "name", str(collection))
         logger.error("Failed to create index %s on %s: %s", keys, col_name, exc)
+        if kwargs.get("unique"):
+            raise
         return None
 
 
@@ -28,6 +35,9 @@ async def _create_indexes(db) -> None:
     await _safe_create_index(db.users, "instagram_account_ids", sparse=True)
     await _safe_create_index(db.users, "razorpay_subscription_id", sparse=True)
     await _safe_create_index(db.users, [("created_at", DESCENDING)])
+    await _safe_create_index(
+        db.users, [("ig_connection_status", ASCENDING), ("ig_token_expires_at", ASCENDING)]
+    )
     # TTL: auto-delete unverified user records when unverified_expires_at is reached
     await _safe_create_index(db.users, "unverified_expires_at", expireAfterSeconds=0)
 
@@ -66,6 +76,10 @@ async def _create_indexes(db) -> None:
         unique=True,
     )
     await _safe_create_index(db.contacts, [("user_id", ASCENDING), ("last_seen_at", DESCENDING)])
+    await _safe_create_index(
+        db.contacts,
+        [("user_id", ASCENDING), ("tags", ASCENDING), ("last_seen_at", DESCENDING)],
+    )
 
     # ── webhook_events (dedup store) ───────────────────────────────────────────
     # TTL: auto-delete dedup records after 48 hours — keeps collection lean
@@ -73,6 +87,11 @@ async def _create_indexes(db) -> None:
         db.webhook_events,
         "received_at",
         expireAfterSeconds=172800,  # 48 hours
+    )
+    # Internal retry sweep: due failed Instagram events.
+    await _safe_create_index(
+        db.webhook_events,
+        [("status", ASCENDING), ("next_retry_at", ASCENDING)],
     )
 
     # ── data_deletion_requests ─────────────────────────────────────────────────
@@ -90,8 +109,15 @@ async def _create_indexes(db) -> None:
 
 
 async def connect_db():
-    db_instance.client = AsyncIOMotorClient(settings.MONGODB_URI)
+    db_instance.client = AsyncIOMotorClient(
+        settings.MONGODB_URI,
+        serverSelectionTimeoutMS=5000,
+        connectTimeoutMS=5000,
+    )
     db_instance.db = db_instance.client[settings.DB_NAME]
+    # Fail startup loudly if MongoDB is unreachable instead of booting
+    # "healthy" and 500ing every request.
+    await db_instance.client.admin.command("ping")
     await _create_indexes(db_instance.db)
     logger.info(f"Connected to MongoDB: {settings.DB_NAME}")
 

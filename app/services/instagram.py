@@ -29,6 +29,89 @@ class InstagramTokenExpiredError(Exception):
         self.error_code = error_code
 
 
+# Meta error classification.
+#
+# Meta types many *temporary* failures as "OAuthException" (rate limits,
+# "service temporarily unavailable", unknown errors), so the type alone
+# must never mark an Instagram account disconnected / needs_reauth —
+# that state is excluded from refresh sweeps, so a blip would silently
+# kill automations until the user manually reconnects. Only genuine
+# auth failures (codes 190 invalid/expired token, 102 session
+# invalidated, incl. their subcodes) are permanent. Everything else is
+# treated as transient/other and retried with backoff; a truly dead
+# token will surface as 190/102 on a later attempt.
+META_PERMANENT_AUTH_ERROR_CODES = frozenset({102, 190})
+META_TRANSIENT_ERROR_CODES = frozenset({
+    1,    # unknown error — Meta explicitly says retry
+    2,    # service temporarily unavailable
+    4,    # application request limit reached
+    17,   # user request limit reached
+    32,   # page/account request limit reached
+    341,  # application limit reached
+    368,  # temporarily blocked for policy reasons (time-boxed)
+    613,  # calls to this api have exceeded the rate limit
+    80001,  # Instagram platform rate limit
+    80002,  # Instagram messaging rate limit
+})
+
+
+def _coerce_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def classify_meta_error(error_obj=None, status_code=None, error_text: str = "") -> str:
+    """Classify a Meta Graph API error.
+
+    Returns "permanent_auth" (token dead; reconnect required),
+    "transient" (retry later; do not disconnect), or "other"
+    (non-auth failure; also do not disconnect).
+    """
+    error_obj = error_obj if isinstance(error_obj, dict) else {}
+    code = _coerce_int(error_obj.get("code"))
+    status = _coerce_int(status_code)
+    text = (error_text or str(error_obj.get("message") or "")).lower()
+
+    # Rate limiting / Meta-side outages are transient even when the
+    # payload is typed OAuthException.
+    if status == 429 or (status is not None and status >= 500):
+        return "transient"
+    if code in META_TRANSIENT_ERROR_CODES:
+        return "transient"
+    if code in META_PERMANENT_AUTH_ERROR_CODES:
+        return "permanent_auth"
+    # Locally-detected unusable token (decrypt failure etc.).
+    if "invalid or corrupted access token" in text:
+        return "permanent_auth"
+    if status == 401:
+        return "permanent_auth"
+    # OAuthException with no/unknown code: not enough evidence the
+    # token is dead. Default to transient so we retry instead of
+    # forcing a reconnect.
+    if error_obj.get("type") == "OAuthException":
+        return "transient"
+    return "other"
+
+
+def is_permanent_meta_auth_error(error_obj=None, status_code=None, error_text: str = "") -> bool:
+    return classify_meta_error(error_obj, status_code, error_text) == "permanent_auth"
+
+
+def _safe_json(resp) -> dict:
+    """Parse a Graph API response body; non-JSON error pages become {}.
+
+    Meta/proxy error responses are sometimes HTML; resp.json() raising
+    ValueError there turned recoverable API errors into bare 500s.
+    """
+    try:
+        data = resp.json()
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 class InstagramService:
 
     @staticmethod
@@ -101,6 +184,7 @@ class InstagramService:
         attachment_type: str = "image",
         comment_id: str | None = None,
         buttons: list[dict] | None = None,
+        _is_fallback: bool = False,
     ) -> dict:
         """Send a DM to an Instagram user via Graph API."""
         try:
@@ -146,14 +230,14 @@ class InstagramService:
             return {"success": False, "error": "Instagram API request failed"}
 
         try:
-            data = resp.json()
+            data = _safe_json(resp)
         except ValueError:
             data = {}
 
         if resp.status_code != 200:
             logger.error("DM failed: status=%s body=%s", resp.status_code, data)
             # If a specific user ID was used and failed with 400/404, retry via /me/messages
-            if endpoint_id != "me" and resp.status_code in {400, 404}:
+            if endpoint_id != "me" and not _is_fallback and resp.status_code in {400, 404}:
                 logger.info("Retrying DM request via /me/messages fallback")
                 fallback_url = f"{BASE_GRAPH_IG}/me/messages"
                 try:
@@ -161,14 +245,16 @@ class InstagramService:
                         resp_fallback = await client.post(fallback_url, json=payload)
                     if resp_fallback.status_code == 200:
                         try:
-                            fb_data = resp_fallback.json()
+                            fb_data = _safe_json(resp_fallback)
                         except ValueError:
                             fb_data = {}
                         return {"success": True, "data": fb_data}
                 except httpx.RequestError:
                     pass
 
-            if buttons:
+            if buttons and not _is_fallback:
+                # One text-only retry maximum: unbounded fallback chains
+                # risk duplicate DMs if Meta accepted an earlier send.
                 logger.warning("Button template DM failed, retrying with standard text message fallback")
                 return await InstagramService.send_dm(
                     access_token=access_token,
@@ -179,13 +265,16 @@ class InstagramService:
                     attachment_type=attachment_type,
                     comment_id=comment_id,
                     buttons=None,
+                    _is_fallback=True,
                 )
-            error_obj = data.get("error") or {}
+            error_obj = data.get("error") if isinstance(data.get("error"), dict) else {}
             return {
                 "success": False,
                 "error": error_obj.get("message", "Instagram API request failed"),
                 "status_code": resp.status_code,
                 "error_code": error_obj.get("code"),
+                "error_subcode": error_obj.get("error_subcode"),
+                "error_type": error_obj.get("type"),
             }
         return {"success": True, "data": data}
 
@@ -209,7 +298,7 @@ class InstagramService:
             async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
                 resp = await client.get(url, params=params)
             if resp.status_code == 200:
-                data = resp.json() or {}
+                data = _safe_json(resp)
                 if data.get("id") or data.get("username"):
                     return data
             return None
@@ -234,7 +323,7 @@ class InstagramService:
             async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
                 resp = await client.get(url, params=params)
                 if resp.status_code == 200:
-                    return resp.json() or {}
+                    return _safe_json(resp)
                 # Fallback to basic fields if extended fields are unsupported on this node
                 logger.info("Extended profile fetch returned %s, falling back to basic fields", resp.status_code)
                 fallback_resp = await client.get(url, params={
@@ -242,7 +331,7 @@ class InstagramService:
                     "access_token": access_token,
                 })
                 if fallback_resp.status_code == 200:
-                    return fallback_resp.json() or {}
+                    return _safe_json(fallback_resp)
                 return {}
         except httpx.RequestError:
             logger.exception("Instagram profile fetch failed")
@@ -268,7 +357,7 @@ class InstagramService:
                     # Fallback to name,username if is_user_follow_business is not supported on this node
                     retry_resp = await client.get(url, params={"fields": "name,username", "access_token": decrypted})
                     if retry_resp.status_code == 200:
-                        return retry_resp.json() or {}
+                        return _safe_json(retry_resp)
 
             if resp.status_code != 200:
                 logger.warning(
@@ -277,7 +366,7 @@ class InstagramService:
                     resp.text[:300],
                 )
                 return {}
-            return resp.json() or {}
+            return _safe_json(resp)
         except httpx.RequestError:
             logger.exception("Instagram messaging user profile lookup failed")
             return {}
@@ -304,7 +393,7 @@ class InstagramService:
                 logger.warning("Instagram business account lookup returned %s", resp.status_code)
                 return None
 
-            payload = resp.json() or {}
+            payload = _safe_json(resp)
             candidates: list[dict] = []
             for account in payload.get("data", []):
                 ig_business = account.get("instagram_business_account") or {}
@@ -355,19 +444,22 @@ class InstagramService:
                 body_sample = resp.text[:300]
                 logger.warning("Instagram media fetch returned %s: %s", resp.status_code, body_sample)
                 try:
-                    payload = resp.json() or {}
+                    payload = _safe_json(resp)
                 except ValueError:
                     payload = {}
-                error_obj = payload.get("error") or {}
+                error_obj = payload.get("error") if isinstance(payload.get("error"), dict) else {}
                 error_code = error_obj.get("code")
-                if error_code in (190, 102) or (resp.status_code in (400, 401) and ("token" in body_sample.lower() or error_code in (190, 102))):
+                # Only permanent auth errors flag needs_reauth upstream;
+                # transient OAuthException-typed failures (rate limit,
+                # Meta outage) just return no media this time.
+                if is_permanent_meta_auth_error(error_obj, resp.status_code):
                     raise InstagramTokenExpiredError(
                         error_message=str(error_obj.get("message") or "Instagram token expired or invalid"),
                         error_code=error_code or 190,
                     )
                 return []
 
-            payload = resp.json() or {}
+            payload = _safe_json(resp)
             items: list[dict] = []
             wanted = (media_type or "all").strip().lower()
             for item in payload.get("data", []):
@@ -415,7 +507,7 @@ class InstagramService:
                     "code": code,
                 })
             try:
-                short = resp.json()
+                short = _safe_json(resp)
             except ValueError:
                 short = {}
             logger.info("Short-lived token response status: %s (credentials=%s)", resp.status_code, credential_source)
@@ -445,7 +537,7 @@ class InstagramService:
                     "access_token": short["access_token"],
                 })
             try:
-                ll_data = resp.json()
+                ll_data = _safe_json(resp)
             except ValueError:
                 ll_data = {}
             logger.info("Long-lived token response status: %s", resp.status_code)
@@ -477,7 +569,7 @@ class InstagramService:
                     "message": message,
                     "access_token": decrypted,
                 })
-            return resp.json()
+            return _safe_json(resp)
         except httpx.RequestError:
             logger.exception("Instagram comment reply failed")
             return {"success": False, "error": "Instagram API request failed"}
@@ -506,7 +598,7 @@ class InstagramService:
                     "access_token": token,
                 })
                 if resp.status_code == 200:
-                    data = resp.json() or {}
+                    data = _safe_json(resp)
                     return bool(data.get("success") is True or data.get("data") is not None or resp.status_code == 200)
 
                 # Retry without mentions if first call fails (e.g. mentions unsupported on this node)
@@ -516,7 +608,7 @@ class InstagramService:
                     "access_token": token,
                 })
                 if resp_fallback.status_code == 200:
-                    data = resp_fallback.json() or {}
+                    data = _safe_json(resp_fallback)
                     return bool(data.get("success") is True or data.get("data") is not None or resp_fallback.status_code == 200)
 
                 logger.warning("Subscribed apps failed with fallback fields: %s %s", resp_fallback.status_code, resp_fallback.text[:200])
@@ -539,7 +631,7 @@ class InstagramService:
             async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
                 resp = await client.get(url, params={"access_token": token})
             if resp.status_code == 200:
-                payload = resp.json() or {}
+                payload = _safe_json(resp)
                 granted = [
                     str(item.get("permission"))
                     for item in payload.get("data", [])
@@ -567,11 +659,14 @@ class InstagramService:
                     "access_token": decrypted,
                 })
                 try:
-                    payload = resp.json() or {}
+                    payload = _safe_json(resp)
                 except ValueError:
                     payload = {}
                 if resp.status_code != 200:
                     logger.warning("Instagram token refresh returned %s: %s", resp.status_code, resp.text[:200])
+                    # Surface HTTP status so callers can classify
+                    # transient (429/5xx) vs permanent auth failures.
+                    payload = {**payload, "status_code": resp.status_code}
                 return payload
         except httpx.RequestError:
             logger.exception("Network error while refreshing Instagram token")
@@ -612,7 +707,7 @@ class InstagramService:
         try:
             direct_ip = ipaddress.ip_address(clean_host)
             if InstagramService.is_forbidden_ip(direct_ip):
-                return False, f"Attachment URL references forbidden IP: {direct_ip}"
+                return False, "Attachment URL references a forbidden address"
             return True, ""
         except ValueError:
             pass
@@ -620,7 +715,7 @@ class InstagramService:
         # 2. Reject obvious local hostnames before DNS resolution
         lower_host = clean_host.lower()
         if lower_host in {"localhost", "localhost.localdomain", "broadcasthost"} or lower_host.endswith(".local"):
-            return False, f"Attachment URL references forbidden host: {clean_host}"
+            return False, "Attachment URL references a forbidden host"
 
         # 3. DNS resolution via getaddrinfo
         loop = asyncio.get_running_loop()
@@ -634,12 +729,14 @@ class InstagramService:
                 socket.SOCK_STREAM,
             )
         except socket.gaierror as exc:
-            return False, f"Could not resolve host '{clean_host}': {exc}"
+            logger.warning("Attachment host resolution failed for %s: %s", clean_host, exc)
+            return False, "Could not resolve attachment URL host"
         except Exception as exc:
-            return False, f"DNS resolution failed for host '{clean_host}': {exc}"
+            logger.warning("Attachment DNS resolution failed for %s: %s", clean_host, exc)
+            return False, "Could not resolve attachment URL host"
 
         if not addr_infos:
-            return False, f"No IP addresses resolved for host '{clean_host}'"
+            return False, "Could not resolve attachment URL host"
 
         for item in addr_infos:
             sockaddr = item[4]
@@ -647,9 +744,9 @@ class InstagramService:
             try:
                 ip_obj = ipaddress.ip_address(ip_str)
                 if InstagramService.is_forbidden_ip(ip_obj):
-                    return False, f"Attachment URL host '{clean_host}' resolves to forbidden IP: {ip_str}"
+                    return False, "Attachment URL host resolves to a forbidden address"
             except ValueError:
-                return False, f"Invalid resolved IP '{ip_str}' for host '{clean_host}'"
+                return False, "Attachment URL host could not be validated"
 
         return True, ""
 
@@ -698,7 +795,7 @@ class InstagramService:
                     try:
                         resp = await client.head(current_url)
                     except httpx.RequestError as exc:
-                        return False, f"Could not reach attachment URL: {exc}"
+                        return False, "Could not reach attachment URL"
 
                     # Re-validate every redirect hop with a max of 3
                     if resp.status_code in {301, 302, 303, 307, 308}:
@@ -711,12 +808,24 @@ class InstagramService:
                         redirect_count += 1
                         continue
 
-                    # Fallback if server doesn't allow HEAD
+                    # Fallback if server doesn't allow HEAD. Stream the
+                    # body and abort past the size cap: a server that
+                    # ignores Range must not be able to exhaust memory.
                     if resp.status_code == 405:
                         try:
-                            resp = await client.get(current_url, headers={"Range": "bytes=0-1024"})
+                            async with client.stream(
+                                "GET", current_url, headers={"Range": "bytes=0-1024"}
+                            ) as stream_resp:
+                                resp = stream_resp
+                                if resp.status_code in {200, 206}:
+                                    total = 0
+                                    async for chunk in resp.aiter_bytes(65536):
+                                        total += len(chunk)
+                                        if total > max_size_bytes:
+                                            return False, "Attachment image size exceeds the 8MB limit"
                         except httpx.RequestError as exc:
-                            return False, f"Could not reach attachment URL: {exc}"
+                            logger.warning("Attachment URL unreachable: %s", exc)
+                            return False, "Could not reach attachment URL"
 
                         if resp.status_code in {301, 302, 303, 307, 308}:
                             if redirect_count >= max_redirects:
@@ -743,4 +852,5 @@ class InstagramService:
 
                     return True, ""
         except Exception as exc:
-            return False, f"Attachment URL validation failed: {str(exc)}"
+            logger.warning("Attachment URL validation failed: %s", exc)
+            return False, "Attachment URL validation failed"
