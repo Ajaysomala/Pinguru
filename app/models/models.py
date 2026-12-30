@@ -78,6 +78,11 @@ class Contact(BaseModel):
     whatsapp_last_message_at: Optional[datetime] = None
     whatsapp_last_inbound_at: Optional[datetime] = None
     tags: List[str] = []
+    # Meta messaging policy (G1): STOP/UNSUBSCRIBE opt-out and the last
+    # inbound DM time that opens the 24h messaging window.
+    opted_out: bool = False
+    opted_out_at: Optional[datetime] = None
+    last_inbound_at: Optional[datetime] = None
     is_following: Optional[bool] = None
     follow_gate_status: Optional[str] = None
     first_seen_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -325,4 +330,3 @@ PLAN_LIMITS = {
 
 def get_plan_limits(plan: str | PlanType) -> dict:
     return PLAN_LIMITS[get_plan_type(plan)]
-

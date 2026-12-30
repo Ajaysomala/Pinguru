@@ -94,6 +94,30 @@ async def _create_indexes(db) -> None:
         [("status", ASCENDING), ("next_retry_at", ASCENDING)],
     )
 
+    # ── comment_dm_history (one private reply per comment) ─────────────
+    await _safe_create_index(
+        db.comment_dm_history,
+        [("user_id", ASCENDING), ("comment_id", ASCENDING)],
+        unique=True,
+        name="user_comment_unique",
+    )
+    await _safe_create_index(
+        db.comment_dm_history, [("user_id", ASCENDING), ("sent_at", DESCENDING)]
+    )
+    # Keep claims well past Meta's 7-day private-reply window, then expire.
+    await _safe_create_index(
+        db.comment_dm_history, "claimed_at", expireAfterSeconds=30 * 86400
+    )
+
+    # ── dm_retry_queue (429 / error 613 / hourly-cap retries) ──────────
+    await _safe_create_index(
+        db.dm_retry_queue, [("status", ASCENDING), ("next_run_at", ASCENDING)]
+    )
+    await _safe_create_index(
+        db.dm_retry_queue, "created_at", expireAfterSeconds=14 * 86400
+    )
+    await _safe_create_index(db.dm_logs, "retry_job_id", sparse=True)
+
     # ── data_deletion_requests ─────────────────────────────────────────────────
     await _safe_create_index(db.data_deletion_requests, "confirmation_code", unique=True)
     await _safe_create_index(db.data_deletion_requests, [("requested_at", DESCENDING)])

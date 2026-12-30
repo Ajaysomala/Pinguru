@@ -20,3 +20,24 @@ os.environ.setdefault("FRONTEND_URL", "https://app.pinguru.me")
 os.environ.setdefault("ADMIN_FRONTEND_URLS", "https://admin-pinguru.pages.dev")
 os.environ.setdefault("ENVIRONMENT", "test")
 
+import pytest  # noqa: E402
+
+
+@pytest.fixture
+def open_messaging_window(monkeypatch):
+    """For tests that call DM handlers directly instead of via
+    handle_messaging_event.
+
+    In production every DM trigger arrives as an inbound webhook
+    message, which opens Meta's 24h window. Tests that skip that entry
+    point treat the recipient as having messaged just now. Comment
+    (private reply) rules and opt-out are still enforced.
+    """
+    from app.services import dm_delivery
+
+    original = dm_delivery._latest_inbound
+    monkeypatch.setattr(
+        dm_delivery,
+        "_latest_inbound",
+        lambda contact, ctx: original(contact, ctx) or dm_delivery._utcnow(),
+    )

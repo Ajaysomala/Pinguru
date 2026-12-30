@@ -26,6 +26,11 @@ from app.routes.webhook import (
 )
 from app.services.instagram import InstagramService
 
+# Direct _send_rule_reply calls simulate inbound-DM-triggered sends
+# (24h window open). Comment-triggered image+text, where the text is
+# skipped outside the window, is covered in test_meta_messaging_policy.
+pytestmark = pytest.mark.usefixtures("open_messaging_window")
+
 
 
 def _audit_req():

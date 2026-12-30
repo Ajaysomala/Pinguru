@@ -28,6 +28,10 @@ from app.services.instagram import (
     BASE_GRAPH_IG,
 )
 
+# Several tests call DM handlers directly, simulating the inbound
+# message that opens Meta's 24h window in production.
+pytestmark = pytest.mark.usefixtures("open_messaging_window")
+
 
 class _MockCollection:
     def __init__(self, data=None):
@@ -222,7 +226,7 @@ def test_fix_2_and_4_dm_trigger_renders_and_enriches_contact(monkeypatch):
                         "sender": {"id": "fan_dm_999"},
                         "recipient": {"id": "biz_123"},
                         "message": {"mid": "mid_001", "text": "promo please"},
-                        "timestamp": 1710000000,
+                        "timestamp": int(datetime.now(timezone.utc).timestamp()),  # inbound now: opens 24h window
                     }
                 ],
             }

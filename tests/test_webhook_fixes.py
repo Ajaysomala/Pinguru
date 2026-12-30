@@ -19,6 +19,10 @@ from app.routes.webhook import (
 )
 from app.services.instagram import InstagramService
 
+# Several tests call DM handlers directly, simulating the inbound
+# message that opens Meta's 24h window in production.
+pytestmark = pytest.mark.usefixtures("open_messaging_window")
+
 
 class _MockCollection:
     def __init__(self, data=None):
@@ -517,7 +521,7 @@ def test_handle_story_mention_event_no_fallback_to_story_reply(monkeypatch):
     monkeypatch.setattr(InstagramService, "decrypt_access_token", lambda tok: tok)
 
     # Mention event occurs
-    mention_value = {"from": {"id": "fan_mentioner"}, "media_id": "sm_100"}
+    mention_value = {"from": {"id": "fan_mentioner"}, "media_id": "sm_100", "comment_id": "mention_c1"}
     asyncio.run(handle_story_mention_event(db, "biz_123", mention_value))
 
     # Must NOT have fallen back to story_reply_rule!
