@@ -88,6 +88,11 @@ async def _create_indexes(db) -> None:
         "received_at",
         expireAfterSeconds=172800,  # 48 hours
     )
+    # Internal retry sweep: due failed Instagram events.
+    await _safe_create_index(
+        db.webhook_events,
+        [("status", ASCENDING), ("next_retry_at", ASCENDING)],
+    )
 
     # ── data_deletion_requests ─────────────────────────────────────────────────
     await _safe_create_index(db.data_deletion_requests, "confirmation_code", unique=True)

@@ -29,6 +29,76 @@ class InstagramTokenExpiredError(Exception):
         self.error_code = error_code
 
 
+# Meta error classification.
+#
+# Meta types many *temporary* failures as "OAuthException" (rate limits,
+# "service temporarily unavailable", unknown errors), so the type alone
+# must never mark an Instagram account disconnected / needs_reauth —
+# that state is excluded from refresh sweeps, so a blip would silently
+# kill automations until the user manually reconnects. Only genuine
+# auth failures (codes 190 invalid/expired token, 102 session
+# invalidated, incl. their subcodes) are permanent. Everything else is
+# treated as transient/other and retried with backoff; a truly dead
+# token will surface as 190/102 on a later attempt.
+META_PERMANENT_AUTH_ERROR_CODES = frozenset({102, 190})
+META_TRANSIENT_ERROR_CODES = frozenset({
+    1,    # unknown error — Meta explicitly says retry
+    2,    # service temporarily unavailable
+    4,    # application request limit reached
+    17,   # user request limit reached
+    32,   # page/account request limit reached
+    341,  # application limit reached
+    368,  # temporarily blocked for policy reasons (time-boxed)
+    613,  # calls to this api have exceeded the rate limit
+    80001,  # Instagram platform rate limit
+    80002,  # Instagram messaging rate limit
+})
+
+
+def _coerce_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def classify_meta_error(error_obj=None, status_code=None, error_text: str = "") -> str:
+    """Classify a Meta Graph API error.
+
+    Returns "permanent_auth" (token dead; reconnect required),
+    "transient" (retry later; do not disconnect), or "other"
+    (non-auth failure; also do not disconnect).
+    """
+    error_obj = error_obj if isinstance(error_obj, dict) else {}
+    code = _coerce_int(error_obj.get("code"))
+    status = _coerce_int(status_code)
+    text = (error_text or str(error_obj.get("message") or "")).lower()
+
+    # Rate limiting / Meta-side outages are transient even when the
+    # payload is typed OAuthException.
+    if status == 429 or (status is not None and status >= 500):
+        return "transient"
+    if code in META_TRANSIENT_ERROR_CODES:
+        return "transient"
+    if code in META_PERMANENT_AUTH_ERROR_CODES:
+        return "permanent_auth"
+    # Locally-detected unusable token (decrypt failure etc.).
+    if "invalid or corrupted access token" in text:
+        return "permanent_auth"
+    if status == 401:
+        return "permanent_auth"
+    # OAuthException with no/unknown code: not enough evidence the
+    # token is dead. Default to transient so we retry instead of
+    # forcing a reconnect.
+    if error_obj.get("type") == "OAuthException":
+        return "transient"
+    return "other"
+
+
+def is_permanent_meta_auth_error(error_obj=None, status_code=None, error_text: str = "") -> bool:
+    return classify_meta_error(error_obj, status_code, error_text) == "permanent_auth"
+
+
 def _safe_json(resp) -> dict:
     """Parse a Graph API response body; non-JSON error pages become {}.
 
@@ -197,12 +267,14 @@ class InstagramService:
                     buttons=None,
                     _is_fallback=True,
                 )
-            error_obj = data.get("error") or {}
+            error_obj = data.get("error") if isinstance(data.get("error"), dict) else {}
             return {
                 "success": False,
                 "error": error_obj.get("message", "Instagram API request failed"),
                 "status_code": resp.status_code,
                 "error_code": error_obj.get("code"),
+                "error_subcode": error_obj.get("error_subcode"),
+                "error_type": error_obj.get("type"),
             }
         return {"success": True, "data": data}
 
@@ -375,9 +447,12 @@ class InstagramService:
                     payload = _safe_json(resp)
                 except ValueError:
                     payload = {}
-                error_obj = payload.get("error") or {}
+                error_obj = payload.get("error") if isinstance(payload.get("error"), dict) else {}
                 error_code = error_obj.get("code")
-                if error_code in (190, 102) or (resp.status_code in (400, 401) and ("token" in body_sample.lower() or error_code in (190, 102))):
+                # Only permanent auth errors flag needs_reauth upstream;
+                # transient OAuthException-typed failures (rate limit,
+                # Meta outage) just return no media this time.
+                if is_permanent_meta_auth_error(error_obj, resp.status_code):
                     raise InstagramTokenExpiredError(
                         error_message=str(error_obj.get("message") or "Instagram token expired or invalid"),
                         error_code=error_code or 190,
@@ -589,6 +664,9 @@ class InstagramService:
                     payload = {}
                 if resp.status_code != 200:
                     logger.warning("Instagram token refresh returned %s: %s", resp.status_code, resp.text[:200])
+                    # Surface HTTP status so callers can classify
+                    # transient (429/5xx) vs permanent auth failures.
+                    payload = {**payload, "status_code": resp.status_code}
                 return payload
         except httpx.RequestError:
             logger.exception("Network error while refreshing Instagram token")

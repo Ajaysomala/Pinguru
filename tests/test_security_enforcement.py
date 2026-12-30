@@ -198,7 +198,9 @@ def test_meta_webhook_fast_ack_non_blocking(monkeypatch):
     assert elapsed < 0.1
     assert resp == {"status": "ok"}
     assert "processed_events" not in resp
-    assert len(bg.tasks) == 1
+    # Two background tasks: process this payload + sweep due failed
+    # events for internal retry. Neither blocks the fast ack.
+    assert len(bg.tasks) == 2
     assert called == []  # Not yet executed
 
     # Executing background tasks runs the processing
@@ -337,7 +339,7 @@ def test_verify_email_constant_time_otp_verification():
             return SimpleNamespace(matched_count=1)
 
     db = SimpleNamespace(users=_FakeUsers(fake_user))
-    payload = OTPVerifyRequest(email="test@example.com", otp="123456")
+    payload = OTPVerifyRequest(email="test@example.com", otp="123456", password="Password123!")
     scope = {"type": "http", "method": "POST", "path": "/auth/verify-email", "headers": [], "client": ("127.0.0.1", 12345)}
     req = Request(scope)
     resp = asyncio.run(verify_email(request=req, data=payload, db=db))

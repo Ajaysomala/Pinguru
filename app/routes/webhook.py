@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from app.config import settings
 from app.database import get_db
 from app.models.models import PlanType, TriggerType, get_plan_limits, get_plan_type
-from app.services.instagram import InstagramService
+from app.services.instagram import InstagramService, is_permanent_meta_auth_error
 from bson import ObjectId
 
 router = APIRouter()
@@ -357,37 +357,76 @@ def _build_follow_not_followed_reminder(user: dict[str, Any]) -> str:
     )
 
 
-async def _claim_event(db, event_key: str, source: str) -> bool:
+# Internal retry for failed Instagram events. Meta already received a
+# 200 (processing runs in a background task), so it will not retry on
+# its own — marking an event "failed" alone loses it. The event payload
+# is therefore stored on the webhook_events record (48h TTL index on
+# received_at bounds retention) and due failures are reprocessed by
+# _retry_due_failed_events, swept on every webhook receipt. Attempts
+# are bounded; after _MAX_EVENT_ATTEMPTS the event is "dead".
+_MAX_EVENT_ATTEMPTS = 5
+_EVENT_RETRY_BASE_SECONDS = 60
+_EVENT_RETRY_MAX_SECONDS = 3600
+
+
+def _event_retry_delay_seconds(attempts: int) -> int:
+    return min(
+        _EVENT_RETRY_BASE_SECONDS * (2 ** max(0, attempts - 1)),
+        _EVENT_RETRY_MAX_SECONDS,
+    )
+
+
+async def _claim_event(
+    db,
+    event_key: str,
+    source: str,
+    payload: dict[str, Any] | None = None,
+) -> bool:
     """Atomically claim a webhook event for processing.
 
     Returns True when the caller owns processing: either the event is new,
-    or a previous attempt marked it "failed" (so a Meta retry can reclaim
-    it instead of being deduped into oblivion). Returns False when the
-    event is already "processing" or "done" — including legacy records
-    written before the status field existed, which count as done.
+    or a previous attempt marked it "failed" (so a Meta retry — or the
+    internal retry sweep — can reclaim it instead of being deduped into
+    oblivion). Returns False when the event is already "processing",
+    "done" or "dead" — including legacy records written before the
+    status field existed, which count as done.
+
+    ``payload`` ({"ig_id": ..., "messaging"|"change": {...}}) is stored
+    on the record so a failed event can be replayed internally without
+    Meta redelivering it.
     """
     now = datetime.now(timezone.utc)
-    result = await db.webhook_events.update_one(
-        {"_id": event_key},
-        {
-            "$setOnInsert": {
-                "source": source,
-                "received_at": now,
-                "status": "processing",
-                "attempts": 1,
-            }
-        },
-        upsert=True,
-    )
-    if result.upserted_id is not None:
-        return True
+    set_on_insert: dict[str, Any] = {
+        "source": source,
+        "received_at": now,
+        "status": "processing",
+        "attempts": 1,
+    }
+    if payload is not None:
+        set_on_insert["payload"] = payload
+    try:
+        result = await db.webhook_events.update_one(
+            {"_id": event_key},
+            {"$setOnInsert": set_on_insert},
+            upsert=True,
+        )
+        if result.upserted_id is not None:
+            return True
+    except Exception as exc:
+        # Concurrent deliveries racing the upsert: fall through to the
+        # reclaim check, which dedupes the loser.
+        if exc.__class__.__name__ != "DuplicateKeyError":
+            raise
 
     # Event exists. Reclaim only if a previous attempt failed. The
     # status filter makes this atomic: concurrent retries cannot both win.
+    reclaim_set: dict[str, Any] = {"status": "processing", "received_at": now}
+    if payload is not None:
+        reclaim_set["payload"] = payload
     reclaimed = await db.webhook_events.update_one(
         {"_id": event_key, "status": "failed"},
         {
-            "$set": {"status": "processing", "received_at": now},
+            "$set": reclaim_set,
             "$inc": {"attempts": 1},
         },
     )
@@ -395,24 +434,57 @@ async def _claim_event(db, event_key: str, source: str) -> bool:
 
 
 async def _finish_event(db, event_key: str, *, success: bool) -> None:
-    """Mark a claimed event done, or failed so a Meta retry can reclaim it."""
+    """Mark a claimed event done, or failed with a bounded internal retry.
+
+    On failure, next_retry_at is set with exponential backoff so the
+    sweep on a later webhook receipt reprocesses the stored payload;
+    once attempts are exhausted the event becomes "dead" and is no
+    longer retried (by us or by a Meta redelivery).
+    """
+    now = datetime.now(timezone.utc)
     try:
-        await db.webhook_events.update_one(
-            {"_id": event_key},
-            {
-                "$set": {
-                    "status": "done" if success else "failed",
-                    "finished_at": datetime.now(timezone.utc),
-                }
-            },
-        )
+        if success:
+            await db.webhook_events.update_one(
+                {"_id": event_key},
+                {"$set": {"status": "done", "finished_at": now,
+                          "next_retry_at": None}},
+            )
+            return
+        attempts = 1
+        find_one = getattr(db.webhook_events, "find_one", None)
+        if find_one is not None:
+            doc = await find_one({"_id": event_key})
+            if doc:
+                attempts = int(doc.get("attempts") or 1)
+        if attempts >= _MAX_EVENT_ATTEMPTS:
+            await db.webhook_events.update_one(
+                {"_id": event_key},
+                {"$set": {"status": "dead", "finished_at": now,
+                          "next_retry_at": None}},
+            )
+            logger.error(
+                "Webhook event %s dead after %d attempts", event_key, attempts
+            )
+        else:
+            await db.webhook_events.update_one(
+                {"_id": event_key},
+                {"$set": {
+                    "status": "failed",
+                    "finished_at": now,
+                    "next_retry_at": now + timedelta(
+                        seconds=_event_retry_delay_seconds(attempts)
+                    ),
+                }},
+            )
     except Exception:
         logger.exception("Failed to update webhook event status: %s", event_key)
 
 
-async def _mark_event_if_new(db, event_key: str, source: str) -> bool:
+async def _mark_event_if_new(
+    db, event_key: str, source: str, payload: dict[str, Any] | None = None
+) -> bool:
     # Backwards-compatible alias: claiming is the new dedup primitive.
-    return await _claim_event(db, event_key, source)
+    return await _claim_event(db, event_key, source, payload)
 
 
 async def _ensure_monthly_dm_count_current(db, user: dict[str, Any]) -> dict[str, Any]:
@@ -996,10 +1068,13 @@ async def _send_rule_reply(
 
         img_status_code = img_result.get("status_code")
         img_error_code = img_result.get("error_code")
-        img_token_expired = (
-            img_status_code == 401
-            or img_error_code in (190, 102)
-            or (img_status_code == 400 and img_error_code in (190, 102))
+        # Transient Meta errors (rate limit / outage, often typed
+        # OAuthException) must not flag the account for reconnect.
+        img_token_expired = is_permanent_meta_auth_error(
+            {"code": img_error_code, "type": img_result.get("error_type"),
+             "error_subcode": img_result.get("error_subcode")},
+            img_status_code,
+            str(img_result.get("error") or ""),
         )
         if not img_result.get("success") and img_token_expired:
             logger.warning(
@@ -1061,10 +1136,11 @@ async def _send_rule_reply(
 
     status_code = result.get("status_code")
     error_code = result.get("error_code")
-    is_token_expired = (
-        status_code == 401
-        or error_code in (190, 102)
-        or (status_code == 400 and error_code in (190, 102))
+    is_token_expired = is_permanent_meta_auth_error(
+        {"code": error_code, "type": result.get("error_type"),
+         "error_subcode": result.get("error_subcode")},
+        status_code,
+        str(result.get("error") or ""),
     )
     if not result["success"] and is_token_expired:
         logger.warning(
@@ -1130,7 +1206,10 @@ async def _process_webhook_payload(db, body: dict[str, Any], raw_body: bytes) ->
                 if not isinstance(messaging, dict):
                     continue
                 event_key = _event_key_for_messaging(ig_id, messaging)
-                if not await _mark_event_if_new(db, event_key, "messaging"):
+                if not await _mark_event_if_new(
+                    db, event_key, "messaging",
+                    {"ig_id": ig_id, "messaging": messaging},
+                ):
                     deduped_events += 1
                     continue
 
@@ -1144,8 +1223,10 @@ async def _process_webhook_payload(db, body: dict[str, Any], raw_body: bytes) ->
                     processed_events += 1
                     await _finish_event(db, event_key, success=True)
                 except Exception:
-                    # Mark failed (not done) so Meta's retry can reclaim
-                    # and reprocess this event instead of being deduped.
+                    # Mark failed (not done) with backoff: the stored
+                    # payload is reprocessed by the internal retry
+                    # sweep (Meta already got a 200 and will not retry),
+                    # and a Meta redelivery can also reclaim it.
                     await _finish_event(db, event_key, success=False)
                     logger.exception(
                         "Failed to process messaging event in webhook: sender_id=%s, recipient_id=%s",
@@ -1157,7 +1238,10 @@ async def _process_webhook_payload(db, body: dict[str, Any], raw_body: bytes) ->
                 if not isinstance(change, dict):
                     continue
                 event_key = _event_key_for_change(ig_id, change)
-                if not await _mark_event_if_new(db, event_key, "change"):
+                if not await _mark_event_if_new(
+                    db, event_key, "change",
+                    {"ig_id": ig_id, "change": change},
+                ):
                     deduped_events += 1
                     continue
                 try:
@@ -1172,6 +1256,64 @@ async def _process_webhook_payload(db, body: dict[str, Any], raw_body: bytes) ->
     except Exception:
         logger.exception("Failed to process webhook payload")
         return {"processed_events": 0, "deduped_events": 0}
+
+
+async def _retry_due_failed_events(
+    db, *, now: datetime | None = None, limit: int = 20
+) -> dict[str, int]:
+    """Reprocess failed events whose backoff has elapsed.
+
+    Swept on every webhook receipt (background task) — no new infra.
+    Each event is re-claimed atomically (failed -> processing), so
+    concurrent sweeps/redeliveries cannot double-process. Bounded by
+    _MAX_EVENT_ATTEMPTS via _finish_event ("dead" thereafter).
+    """
+    now = now or datetime.now(timezone.utc)
+    try:
+        cursor = db.webhook_events.find(
+            {
+                "status": "failed",
+                "next_retry_at": {"$lte": now},
+                "payload": {"$exists": True},
+            }
+        )
+        docs = await cursor.to_list(limit)
+    except Exception:
+        logger.exception("Failed-event retry sweep could not query webhook_events")
+        return {"retried": 0, "succeeded": 0}
+
+    retried = 0
+    succeeded = 0
+    for doc in docs or []:
+        payload = doc.get("payload") if isinstance(doc, dict) else None
+        if not isinstance(payload, dict) or not payload:
+            continue
+        event_key = doc.get("_id")
+        if not event_key:
+            continue
+        if not await _claim_event(
+            db, event_key, str(doc.get("source") or "retry"), payload
+        ):
+            continue
+        retried += 1
+        try:
+            if isinstance(payload.get("messaging"), dict):
+                messaging = payload["messaging"]
+                recipient_id = (messaging.get("recipient") or {}).get("id") or payload.get("ig_id")
+                await handle_messaging_event(db, str(recipient_id or ""), messaging)
+            elif isinstance(payload.get("change"), dict):
+                await handle_change_event(db, payload.get("ig_id"), payload["change"])
+            else:
+                raise ValueError(f"Stored payload for {event_key} has no messaging/change")
+        except Exception:
+            await _finish_event(db, event_key, success=False)
+            logger.exception("Internal retry failed for webhook event %s", event_key)
+        else:
+            await _finish_event(db, event_key, success=True)
+            succeeded += 1
+    if retried:
+        logger.info("Internal webhook retry sweep: retried=%d succeeded=%d", retried, succeeded)
+    return {"retried": retried, "succeeded": succeeded}
 
 
 @router.get("/instagram")
@@ -1224,6 +1366,7 @@ async def handle_webhook(
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
     database = db if db is not None else get_db()
     background_tasks.add_task(_process_webhook_payload, database, body, raw_body)
+    background_tasks.add_task(_retry_due_failed_events, database)
     return {"status": "ok"}
 
 

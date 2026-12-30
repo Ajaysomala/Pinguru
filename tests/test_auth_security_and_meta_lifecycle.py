@@ -302,9 +302,11 @@ def test_register_resends_otp_for_unverified_account(test_setup):
         assert user2 is not None
         assert user2.get("otp_hash") != first_otp_hash
         assert user2.get("unverified_expires_at") is not None
-        # Re-register must NOT overwrite the pending password
-        # (pre-hijacking): original password still valid, new one is not.
-        assert verify_password("Password123!", user2["hashed_password"])
+        # No caller-supplied password is ever stored for an unverified
+        # account (pre-hijacking): neither the first nor the second
+        # register password is valid. The real password is set at OTP
+        # verification by whoever proves inbox control.
+        assert not verify_password("Password123!", user2["hashed_password"])
         assert not verify_password("NewPassword456!", user2["hashed_password"])
 
 
@@ -329,7 +331,10 @@ def test_verify_email_unsets_unverified_expires_at(test_setup):
         )
     )
 
-    verify_resp = client.post("/auth/verify-email", json={"email": test_email, "otp": known_otp})
+    verify_resp = client.post(
+        "/auth/verify-email",
+        json={"email": test_email, "otp": known_otp, "password": "Password123!"},
+    )
     assert verify_resp.status_code == 200, verify_resp.text
 
     user = asyncio.run(mock_db.users.find_one({"email": test_email}))
@@ -670,13 +675,19 @@ def test_already_verified_email_with_any_otp_returns_no_set_cookie(test_setup):
     )
 
     client.cookies.clear()
-    bad_resp = client.post("/auth/verify-email", json={"email": unverified_email, "otp": "000000"})
+    bad_resp = client.post(
+        "/auth/verify-email",
+        json={"email": unverified_email, "otp": "000000", "password": "Password123!"},
+    )
     assert bad_resp.status_code == 400
     assert "set-cookie" not in bad_resp.headers
     assert not client.cookies.get("pg_token")
 
     # 2. Correct OTP -> 200 and DOES set pg_token
-    good_resp = client.post("/auth/verify-email", json={"email": unverified_email, "otp": correct_otp})
+    good_resp = client.post(
+        "/auth/verify-email",
+        json={"email": unverified_email, "otp": correct_otp, "password": "Password123!"},
+    )
     assert good_resp.status_code == 200
     assert "set-cookie" in good_resp.headers
     assert client.cookies.get("pg_token") is not None
