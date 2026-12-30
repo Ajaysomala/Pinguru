@@ -2,7 +2,7 @@ import asyncio
 from datetime import datetime, timezone, timedelta
 import logging
 from typing import Any
-from app.services.instagram import InstagramService
+from app.services.instagram import InstagramService, classify_meta_error
 from app.database import get_db
 
 logger = logging.getLogger(__name__)
@@ -114,18 +114,18 @@ async def refresh_expiring_tokens(db: Any, days_ahead: int = 10) -> dict[str, in
                     error_msg,
                 )
 
-                # Classify: only genuine OAuth/token errors kill the
-                # connection. Network errors, Meta 429/5xx and other
-                # transient failures must NOT mark needs_reauth (that
-                # state is excluded from future sweeps, so a blip would
-                # silently kill automations forever). Transient failures
-                # back off exponentially and retry on a later sweep.
+                # Classify: only genuine auth errors (190/102) kill the
+                # connection. Meta types temporary failures (rate
+                # limits, service unavailable, unknown errors) as
+                # OAuthException too, so type alone must NOT mark
+                # needs_reauth (that state is excluded from future
+                # sweeps, so a blip would silently kill automations
+                # forever). Transient failures back off exponentially
+                # and retry on a later sweep.
                 error_text = str(res.get("error") or "")
-                is_permanent = (
-                    error_code in (190, 102)
-                    or error_obj.get("type") == "OAuthException"
-                    or "Invalid or corrupted access token" in error_text
-                )
+                is_permanent = classify_meta_error(
+                    error_obj, res.get("status_code"), error_text
+                ) == "permanent_auth"
                 if is_permanent:
                     new_status = "expired" if is_already_expired else "needs_reauth"
                     await db.users.update_one(

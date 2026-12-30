@@ -184,6 +184,45 @@ async def _enforce_rule_limit(db, user_id: Any, plan: PlanType) -> None:
         logger.exception("Failed to enforce rule limit for user=%s", user_id)
 
 
+async def _retry_superseded_cancellations(db, user: dict[str, Any]) -> list[str]:
+    """Cancel subscriptions superseded by a newer activation.
+
+    Ids live in ``superseded_razorpay_subscription_ids`` until the
+    provider confirms cancellation, so a failed cancel (or a crash
+    between promoting the new subscription and cancelling the old one)
+    is retried on the next checkout/activation instead of silently
+    double-billing. Returns the ids still awaiting cancellation.
+    """
+    pending = [str(x) for x in (user.get("superseded_razorpay_subscription_ids") or []) if x]
+    if not pending:
+        return []
+    still_pending: list[str] = []
+    terminal_ids = [str(x) for x in (user.get("terminal_razorpay_subscription_ids") or [])]
+    for sub_id in pending:
+        if await _cancel_razorpay_subscription(sub_id):
+            if sub_id not in terminal_ids:
+                terminal_ids.append(sub_id)
+        else:
+            still_pending.append(sub_id)
+            logger.warning(
+                "Superseded Razorpay subscription %s for user=%s still "
+                "not cancelled; will retry", sub_id, str(user.get("_id")),
+            )
+    if still_pending != pending or terminal_ids != [
+        str(x) for x in (user.get("terminal_razorpay_subscription_ids") or [])
+    ]:
+        await db.users.update_one(
+            {"_id": user["_id"]},
+            {"$set": {
+                "superseded_razorpay_subscription_ids": still_pending,
+                "terminal_razorpay_subscription_ids": terminal_ids,
+            }},
+        )
+        user["superseded_razorpay_subscription_ids"] = still_pending
+        user["terminal_razorpay_subscription_ids"] = terminal_ids
+    return still_pending
+
+
 async def _clear_stale_pending_checkout(db, user: dict[str, Any]) -> bool:
     pending_plan = user.get("pending_plan")
     if pending_plan not in {PlanType.Starter.value, PlanType.Pro.value}:
@@ -206,9 +245,25 @@ async def _clear_stale_pending_checkout(db, user: dict[str, Any]) -> bool:
         return False
 
     pending_sub_id = _pending_subscription_id(user)
-    if pending_sub_id:
-        # Do not orphan a still-payable subscription at the provider.
-        await _cancel_razorpay_subscription(pending_sub_id)
+    if pending_sub_id and not await _cancel_razorpay_subscription(pending_sub_id):
+        # Do not orphan a still-payable subscription at the provider:
+        # keep the pending checkout recorded (with the failed
+        # cancellation noted) so the next checkout attempt retries the
+        # cancel instead of clearing local state while Razorpay can
+        # still charge the stale subscription.
+        await db.users.update_one(
+            {"_id": user["_id"]},
+            {"$set": {
+                "pending_cancellation_failed_at": datetime.now(timezone.utc),
+                "pending_cancellation_subscription_id": pending_sub_id,
+            }},
+        )
+        logger.warning(
+            "Stale pending checkout NOT cleared for user=%s: Razorpay "
+            "cancellation of %s failed; will retry",
+            str(user.get("_id")), pending_sub_id,
+        )
+        return False
     await db.users.update_one(
         {"_id": user["_id"]},
         {
@@ -217,6 +272,8 @@ async def _clear_stale_pending_checkout(db, user: dict[str, Any]) -> bool:
                 "pending_plan_billing_cycle": None,
                 "pending_razorpay_subscription_id": None,
                 "checkout_initiated_at": None,
+                "pending_cancellation_failed_at": None,
+                "pending_cancellation_subscription_id": None,
             }
         },
     )
@@ -266,6 +323,10 @@ async def create_checkout_session(
 
     if _plan_rank(target_plan) <= _plan_rank(current_plan):
         raise HTTPException(status_code=400, detail="Only upgrades are allowed")
+
+    # Best-effort: cancel any superseded subscription whose earlier
+    # cancellation failed, before creating another payable one.
+    await _retry_superseded_cancellations(db, user)
 
     if await _clear_stale_pending_checkout(db, user):
         user = await db.users.find_one({"_id": user["_id"]}) or user
@@ -438,31 +499,98 @@ def _header(request: Request, name: str) -> str:
     return ""
 
 
+# A claim left in "processing" longer than this is assumed to belong to
+# a crashed worker and may be reclaimed by a Razorpay retry. Processing
+# itself is a handful of DB writes + at most one provider cancel call
+# (15s timeout), so 5 minutes is generous.
+_RAZORPAY_CLAIM_STALE_AFTER = timedelta(minutes=5)
+
+
 async def _claim_razorpay_event(db, event_id: str, event_type: str) -> bool:
-    """Ledger dedup: False if this Razorpay event was already processed."""
+    """Atomically claim a Razorpay event for processing.
+
+    Same claim/status pattern as the Instagram webhook (_claim_event):
+    True when the caller owns processing — the event is new, a previous
+    attempt marked it "failed", or a previous claim went stale (worker
+    crashed mid-processing). False when it is already "processing"
+    (concurrent duplicate) or "done" (including legacy records written
+    before the status field existed, which count as done). The event is
+    only marked "done" by _finish_razorpay_event after processing
+    succeeds, so a crash no longer loses the payment event: Razorpay's
+    retry reclaims and reprocesses it.
+    """
     if not event_id:
         return True
     col = getattr(db, "webhook_events", None)
     if col is None:
         return True
     key = f"rzp:{event_id}"
+    now = datetime.now(timezone.utc)
     try:
-        existing = await col.find_one({"_id": key})
-        if existing:
-            return False
-        await col.insert_one({
-            "_id": key,
-            "source": "razorpay",
-            "event": event_type,
-            "status": "done",
-            "created_at": datetime.now(timezone.utc),
-        })
-    except Exception as exc:
-        # DuplicateKeyError means a concurrent delivery claimed it first.
-        if exc.__class__.__name__ == "DuplicateKeyError":
-            return False
+        try:
+            result = await col.update_one(
+                {"_id": key},
+                {"$setOnInsert": {
+                    "source": "razorpay",
+                    "event": event_type,
+                    "status": "processing",
+                    "attempts": 1,
+                    "received_at": now,
+                    "created_at": now,
+                }},
+                upsert=True,
+            )
+            if getattr(result, "upserted_id", None) is not None:
+                return True
+        except Exception as exc:
+            # Concurrent deliveries racing the upsert: one wins the
+            # insert, the other gets DuplicateKeyError and must fall
+            # through to the reclaim checks (which will dedupe it).
+            if exc.__class__.__name__ != "DuplicateKeyError":
+                raise
+
+        # Event exists. Reclaim only a failed attempt, or a processing
+        # claim stale enough that its worker must have died. The status
+        # filter makes this atomic: concurrent retries cannot both win.
+        reclaimed = await col.update_one(
+            {"_id": key, "status": "failed"},
+            {"$set": {"status": "processing", "received_at": now},
+             "$inc": {"attempts": 1}},
+        )
+        if getattr(reclaimed, "matched_count", 0):
+            return True
+        reclaimed = await col.update_one(
+            {"_id": key, "status": "processing",
+             "received_at": {"$lt": now - _RAZORPAY_CLAIM_STALE_AFTER}},
+            {"$set": {"status": "processing", "received_at": now},
+             "$inc": {"attempts": 1}},
+        )
+        return bool(getattr(reclaimed, "matched_count", 0))
+    except Exception:
+        # Ledger unavailable: process rather than drop a payment event.
+        # Processing below is idempotent (pending/active match checks,
+        # terminal tombstones), so a duplicate is safer than a loss.
         logger.exception("Razorpay event ledger failed for %s", event_id)
-    return True
+        return True
+
+
+async def _finish_razorpay_event(db, event_id: str, *, success: bool) -> None:
+    """Mark a claimed event done, or failed so a retry can reclaim it."""
+    if not event_id:
+        return
+    col = getattr(db, "webhook_events", None)
+    if col is None:
+        return
+    try:
+        await col.update_one(
+            {"_id": f"rzp:{event_id}"},
+            {"$set": {
+                "status": "done" if success else "failed",
+                "finished_at": datetime.now(timezone.utc),
+            }},
+        )
+    except Exception:
+        logger.exception("Failed to update Razorpay event status: %s", event_id)
 
 
 @router.post("/razorpay-webhook")
@@ -490,9 +618,25 @@ async def razorpay_webhook(request: Request, db=Depends(get_db)):
     event_type = str(event.get("event") or "")
     logger.info(f"Razorpay webhook: {event_type}")
 
-    if not await _claim_razorpay_event(db, _header(request, "x-razorpay-event-id"), event_type):
+    event_id = _header(request, "x-razorpay-event-id")
+    if not await _claim_razorpay_event(db, event_id, event_type):
         return {"status": "ok", "deduped": True}
 
+    try:
+        result = await _process_razorpay_event(db, event, event_type)
+    except Exception:
+        # Mark failed (not done) and surface a 500 so Razorpay retries;
+        # the retry reclaims the event instead of being deduped.
+        await _finish_razorpay_event(db, event_id, success=False)
+        logger.exception("Failed to process Razorpay event %s (%s)", event_id, event_type)
+        raise HTTPException(status_code=500, detail="Webhook processing failed; retry")
+    await _finish_razorpay_event(db, event_id, success=True)
+    return result
+
+
+async def _process_razorpay_event(db, event: dict[str, Any], event_type: str) -> dict[str, Any]:
+    """Apply one claimed Razorpay event. Must stay idempotent: a retry
+    after a mid-processing crash re-runs this from the top."""
     payload_root = event.get("payload") if isinstance(event.get("payload"), dict) else {}
     sub_root = payload_root.get("subscription") if isinstance(payload_root.get("subscription"), dict) else {}
     entity = sub_root.get("entity") if isinstance(sub_root.get("entity"), dict) else {}
@@ -553,6 +697,18 @@ async def razorpay_webhook(request: Request, db=Depends(get_db)):
             )
             return {"status": "ignored"}
 
+        # Any previous subscription distinct from the incoming one is
+        # superseded — including a halted/paused one kept in
+        # razorpay_subscription_id while the plan was downgraded to
+        # free. Previously the free-plan case skipped cancellation, so
+        # buying again after a halt left the old subscription payable
+        # (double billing if it later resumed/charged).
+        superseded_ids = [
+            str(x) for x in (user_doc.get("superseded_razorpay_subscription_ids") or []) if x
+        ]
+        if active_sub_id and active_sub_id != incoming_sub_id and active_sub_id not in superseded_ids:
+            superseded_ids.append(active_sub_id)
+
         update_set = {
             "plan": plan_enum.value,
             "dm_limit": get_plan_limits(plan_enum).get("dm_limit"),
@@ -562,7 +718,13 @@ async def razorpay_webhook(request: Request, db=Depends(get_db)):
             "billing_cycle": billing_cycle,
             "pending_plan_billing_cycle": None,
             "checkout_initiated_at": None,
+            "pending_cancellation_failed_at": None,
+            "pending_cancellation_subscription_id": None,
             "subscription_status": entity_status or "active",
+            # Persisted in the same write as promotion: if we crash
+            # before cancelling, the retry (active-match) still sees
+            # the superseded ids and cancels them.
+            "superseded_razorpay_subscription_ids": superseded_ids,
         }
         if entity.get("current_end"):
             try:
@@ -573,13 +735,12 @@ async def razorpay_webhook(request: Request, db=Depends(get_db)):
                 pass
         await db.users.update_one({"_id": user_object_id}, {"$set": update_set})
 
-        # Upgrade: cancel the superseded active subscription so the
-        # user is not double-billed, and tombstone it.
-        if active_sub_id and active_sub_id != incoming_sub_id and current_plan != PlanType.Free:
-            await _cancel_razorpay_subscription(active_sub_id)
-            await db.users.update_one(
-                {"_id": user_object_id},
-                {"$set": {"terminal_razorpay_subscription_ids": terminal_ids + [active_sub_id]}},
+        if superseded_ids:
+            await _retry_superseded_cancellations(
+                db,
+                {**user_doc,
+                 "superseded_razorpay_subscription_ids": superseded_ids,
+                 "terminal_razorpay_subscription_ids": terminal_ids},
             )
 
     elif event_type == "subscription.charged":
@@ -619,6 +780,30 @@ async def razorpay_webhook(request: Request, db=Depends(get_db)):
         if user_doc is None:
             user_doc = await db.users.find_one({"pending_razorpay_subscription_id": incoming_sub_id})
         if user_doc is None:
+            # A superseded subscription reaching a terminal state is
+            # exactly what we wanted: drop it from the retry list and
+            # tombstone it, without touching the current plan.
+            owner = await db.users.find_one(
+                {"superseded_razorpay_subscription_ids": incoming_sub_id}
+            )
+            if owner is not None:
+                remaining = [
+                    str(x) for x in (owner.get("superseded_razorpay_subscription_ids") or [])
+                    if str(x) != incoming_sub_id
+                ]
+                owner_terminal = [
+                    str(x) for x in (owner.get("terminal_razorpay_subscription_ids") or [])
+                ]
+                if incoming_sub_id not in owner_terminal:
+                    owner_terminal.append(incoming_sub_id)
+                await db.users.update_one(
+                    {"_id": owner["_id"]},
+                    {"$set": {
+                        "superseded_razorpay_subscription_ids": remaining,
+                        "terminal_razorpay_subscription_ids": owner_terminal,
+                    }},
+                )
+                return {"status": "ok"}
             logger.warning("Terminal event for unknown subscription %s", incoming_sub_id)
             return {"status": "ok"}
 
@@ -653,20 +838,26 @@ async def razorpay_webhook(request: Request, db=Depends(get_db)):
         # subscription.resumed can restore the plan; terminal events
         # clear it and tombstone against replayed activations.
         keep_id = event_type in ("subscription.paused", "subscription.halted")
-        await db.users.update_one(
-            {"_id": user_doc["_id"]},
-            {"$set": {
-                "plan": PlanType.Free.value,
-                "dm_limit": get_plan_limits(PlanType.Free).get("dm_limit"),
-                "razorpay_subscription_id": incoming_sub_id if keep_id else None,
+        downgrade_set: dict[str, Any] = {
+            "plan": PlanType.Free.value,
+            "dm_limit": get_plan_limits(PlanType.Free).get("dm_limit"),
+            "razorpay_subscription_id": incoming_sub_id if keep_id else None,
+            "billing_cycle": None,
+            "subscription_status": event_type.split(".")[-1],
+            "terminal_razorpay_subscription_ids": terminal_ids if not keep_id else user_doc.get("terminal_razorpay_subscription_ids") or [],
+        }
+        # A distinct pending checkout (e.g. re-purchase after a halt)
+        # must survive the old subscription's terminal event.
+        if not pending_sub_id or pending_sub_id == incoming_sub_id:
+            downgrade_set.update({
                 "pending_plan": None,
                 "pending_razorpay_subscription_id": None,
-                "billing_cycle": None,
                 "pending_plan_billing_cycle": None,
                 "checkout_initiated_at": None,
-                "subscription_status": event_type.split(".")[-1],
-                "terminal_razorpay_subscription_ids": terminal_ids if not keep_id else user_doc.get("terminal_razorpay_subscription_ids") or [],
-            }},
+            })
+        await db.users.update_one(
+            {"_id": user_doc["_id"]},
+            {"$set": downgrade_set},
         )
         await _enforce_rule_limit(db, user_doc["_id"], PlanType.Free)
 

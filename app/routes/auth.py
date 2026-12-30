@@ -33,7 +33,11 @@ from app.services.sandbox import (
 from app.models.models import PLAN_LIMITS, PlanType, UserCreate, get_plan_type
 from app.security import limiter
 from app.services.email import send_otp_email, send_password_reset_email
-from app.services.instagram import InstagramService, InstagramTokenExpiredError
+from app.services.instagram import (
+    InstagramService,
+    InstagramTokenExpiredError,
+    is_permanent_meta_auth_error,
+)
 from cryptography.fernet import InvalidToken
 
 router = APIRouter()
@@ -57,6 +61,12 @@ class GoogleAuthRequest(BaseModel):
 class OTPVerifyRequest(BaseModel):
     email: EmailStr
     otp: str
+    # The password is set at verification time, by whoever proves control
+    # of the inbox with the OTP — never at register time (see register()).
+    # Optional in the schema only so an old frontend that omits it gets a
+    # clear 400 from verify_email instead of a bare 422; verification
+    # without a password is always rejected.
+    password: str | None = None
 
 
 class OTPResendRequest(BaseModel):
@@ -537,10 +547,15 @@ async def register(request: Request, data: UserCreate, db=Depends(get_db)):
             otp_expires = now + timedelta(minutes=5)
             unverified_expires = now + timedelta(hours=24)
 
-            # Do NOT overwrite hashed_password here: anyone can re-register
-            # an unverified email, and replacing the pending credential
-            # lets an attacker plant a password the victim then verifies.
+            # Never persist a caller-supplied password for an unverified
+            # account. Anyone can register someone else's email first;
+            # if that password were kept, the victim verifying the OTP
+            # would activate the attacker's credential (pre-hijacking).
+            # The real password is supplied at OTP verification and set
+            # then. Scrub to a fresh unusable random hash here too, so
+            # any password planted before this fix is wiped on re-register.
             update_data: dict[str, Any] = {
+                "hashed_password": hash_password(secrets.token_urlsafe(32)),
                 "otp_hash": hash_otp(otp),
                 "otp_expires_at": otp_expires,
                 "otp_attempts": 0,
@@ -589,7 +604,11 @@ async def register(request: Request, data: UserCreate, db=Depends(get_db)):
 
     user_doc = {
         "email": email,
-        "hashed_password": hash_password(data.password),
+        # Unusable random hash until verification: data.password is
+        # accepted (and strength-validated by UserCreate) for frontend
+        # compatibility but deliberately NOT stored. verify_email sets
+        # the password supplied by whoever proves inbox control.
+        "hashed_password": hash_password(secrets.token_urlsafe(32)),
         "plan": PlanType.Free.value,
         "dm_limit": PLAN_LIMITS[PlanType.Free]["dm_limit"],
         "dm_count_this_month": 0,
@@ -654,7 +673,17 @@ async def verify_email(request: Request, data: OTPVerifyRequest, db=Depends(get_
     if user.get("email_verified"):
         return {"message": "Already verified"}
 
-
+    # Password is set here, at verification, by whoever holds the OTP.
+    # Reject before consuming an OTP attempt so an old frontend that
+    # does not send a password fails clearly (and can retry with the
+    # same code after updating) instead of activating whatever password
+    # was planted at register time.
+    if not data.password:
+        raise HTTPException(
+            status_code=400,
+            detail="Password is required to complete verification. Please re-enter your password and try again.",
+        )
+    _validate_password_strength(data.password)
 
     if len(otp) != 6 or not otp.isdigit():
         raise HTTPException(status_code=400, detail="OTP must be a 6-digit code")
@@ -681,6 +710,11 @@ async def verify_email(request: Request, data: OTPVerifyRequest, db=Depends(get_
         {
             "$set": {
                 "email_verified": True,
+                # The verifying user's password, hashed now. This
+                # overwrites the unusable register-time placeholder
+                # (and any pre-fix planted password) atomically with
+                # verification.
+                "hashed_password": hash_password(data.password),
                 "otp_hash": None,
                 "otp_expires_at": None,
                 "otp_attempts": 0,
@@ -1501,8 +1535,11 @@ async def refresh_instagram_token(
     new_token = result.get("access_token")
     if not new_token:
         error_obj = result.get("error") if isinstance(result.get("error"), dict) else {}
-        error_code = error_obj.get("code")
-        if error_code in (190, 102) or "token" in str(result).lower():
+        # Only permanent auth errors (190/102) force reconnect;
+        # transient OAuthException-typed Meta failures must not.
+        if is_permanent_meta_auth_error(
+            error_obj, result.get("status_code"), str(result.get("error") or "")
+        ):
             await db.users.update_one(
                 {"_id": user["_id"]},
                 {"$set": {"ig_connection_status": "needs_reauth"}},
