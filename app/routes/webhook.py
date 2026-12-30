@@ -14,6 +14,15 @@ from pydantic import BaseModel
 from app.config import sandbox_active, settings
 from app.database import get_db
 from app.models.models import PlanType, TriggerType, get_plan_limits, get_plan_type
+from app.services.dm_delivery import (
+    dm_log_fields,
+    event_context,
+    is_opt_out_message,
+    mark_opted_out,
+    parse_event_time,
+    record_inbound,
+    send_dm_with_policy,
+)
 from app.services.instagram import InstagramService, is_permanent_meta_auth_error
 from app.services.language_matching import matched_keyword as _multilingual_matched_keyword
 from app.services.language_matching import multilingual_keyword_match
@@ -306,7 +315,14 @@ def _build_follow_not_followed_reminder(user: dict[str, Any]) -> str:
     )
 
 
-# Internal retry for failed Instagram events. Meta already received a
+# Internal retry for failed Instagram events. This layer replays whole
+# events only when handling raised an unexpected exception. Known
+# rate-limit outcomes (429/613, hourly private-reply cap) never raise:
+# dm_delivery queues them in dm_retry_queue and reports success, so the
+# event completes here and is not replayed (no double-retry / double
+# send). See app/services/dm_delivery.py module docstring.
+#
+# Meta already received a
 # 200 (processing runs in a background task), so it will not retry on
 # its own — marking an event "failed" alone loses it. The event payload
 # is therefore stored on the webhook_events record (48h TTL index on
@@ -772,13 +788,15 @@ async def _send_rule_reply(
             else:
                 prompt_message = _build_follow_prompt(user)
                 follow_buttons = _build_follow_buttons(user)
-                prompt_result = await InstagramService.send_dm(
-                    access_token=user["instagram_access_token"],
+                prompt_result = await send_dm_with_policy(
+                    db,
+                    user,
                     recipient_ig_id=recipient_id,
                     message=prompt_message,
-                    ig_user_id=user["instagram_user_id"],
                     comment_id=comment_id,
                     buttons=follow_buttons,
+                    rule_id=rule.get("_id"),
+                    trigger_type=trigger_type,
                 )
 
                 await db.dm_logs.insert_one(
@@ -788,7 +806,7 @@ async def _send_rule_reply(
                         "recipient_ig_id": recipient_id,
                         "message_sent": prompt_message,
                         "trigger_type": trigger_type,
-                        "status": "sent" if prompt_result["success"] else "failed",
+                        **dm_log_fields(prompt_result),
                         "sent_at": datetime.now(timezone.utc),
                     }
                 )
@@ -837,12 +855,14 @@ async def _send_rule_reply(
         if not has_email:
             prompt_message = str(rule.get("email_capture_prompt") or "What's the best email address to send your link to? 📩").strip()
             prompt_message = _apply_plan_footer(prompt_message, user_plan)
-            prompt_result = await InstagramService.send_dm(
-                access_token=user["instagram_access_token"],
+            prompt_result = await send_dm_with_policy(
+                db,
+                user,
                 recipient_ig_id=recipient_id,
                 message=prompt_message,
-                ig_user_id=user["instagram_user_id"],
                 comment_id=comment_id,
+                rule_id=rule.get("_id"),
+                trigger_type=trigger_type,
             )
 
             await db.dm_logs.insert_one(
@@ -852,7 +872,7 @@ async def _send_rule_reply(
                     "recipient_ig_id": recipient_id,
                     "message_sent": prompt_message,
                     "trigger_type": trigger_type,
-                    "status": "sent" if prompt_result["success"] else "failed",
+                    **dm_log_fields(prompt_result),
                     "sent_at": datetime.now(timezone.utc),
                 }
             )
@@ -900,12 +920,14 @@ async def _send_rule_reply(
         if not has_phone:
             prompt_message = str(rule.get("capture_phone_prompt") or "What's your WhatsApp or phone number so we can text you the details? 📱").strip()
             prompt_message = _apply_plan_footer(prompt_message, user_plan)
-            prompt_result = await InstagramService.send_dm(
-                access_token=user["instagram_access_token"],
+            prompt_result = await send_dm_with_policy(
+                db,
+                user,
                 recipient_ig_id=recipient_id,
                 message=prompt_message,
-                ig_user_id=user["instagram_user_id"],
                 comment_id=comment_id,
+                rule_id=rule.get("_id"),
+                trigger_type=trigger_type,
             )
 
             await db.dm_logs.insert_one(
@@ -915,7 +937,7 @@ async def _send_rule_reply(
                     "recipient_ig_id": recipient_id,
                     "message_sent": prompt_message,
                     "trigger_type": trigger_type,
-                    "status": "sent" if prompt_result["success"] else "failed",
+                    **dm_log_fields(prompt_result),
                     "sent_at": datetime.now(timezone.utc),
                 }
             )
@@ -1005,14 +1027,16 @@ async def _send_rule_reply(
 
     if attachment_url:
         # Send image first, then text sequentially
-        img_result = await InstagramService.send_dm(
-            access_token=user["instagram_access_token"],
+        img_result = await send_dm_with_policy(
+            db,
+            user,
             recipient_ig_id=recipient_id,
             message="",
-            ig_user_id=user["instagram_user_id"],
             attachment_url=attachment_url,
             attachment_type=attachment_type,
             comment_id=comment_id,
+            rule_id=rule.get("_id"),
+            trigger_type=trigger_type,
         )
 
         img_status_code = img_result.get("status_code")
@@ -1042,24 +1066,44 @@ async def _send_rule_reply(
         # If image succeeded with comment_id, subsequent text message goes to recipient_id directly
         text_comment_id = None if img_result.get("success") else comment_id
 
-        text_result = await InstagramService.send_dm(
-            access_token=user["instagram_access_token"],
+        text_result = await send_dm_with_policy(
+            db,
+            user,
             recipient_ig_id=recipient_id,
             message=reply,
-            ig_user_id=user["instagram_user_id"],
             comment_id=text_comment_id,
             buttons=dm_buttons,
+            rule_id=rule.get("_id"),
+            trigger_type=trigger_type,
         )
+
+        if text_result.get("skipped") and img_result.get("success"):
+            # The image was (or is queued as) the one private reply; the
+            # follow-up text needs the 24h window, which a comment alone
+            # does not open. Log the skip instead of silently dropping it.
+            await db.dm_logs.insert_one(
+                {
+                    "user_id": str(user["_id"]),
+                    "rule_id": str(rule["_id"]),
+                    "recipient_ig_id": recipient_id,
+                    "message_sent": reply,
+                    "trigger_type": trigger_type,
+                    **dm_log_fields(text_result),
+                    "sent_at": datetime.now(timezone.utc),
+                }
+            )
 
         result = text_result if text_result.get("success") else (img_result if img_result.get("success") else text_result)
     else:
-        result = await InstagramService.send_dm(
-            access_token=user["instagram_access_token"],
+        result = await send_dm_with_policy(
+            db,
+            user,
             recipient_ig_id=recipient_id,
             message=reply,
-            ig_user_id=user["instagram_user_id"],
             comment_id=comment_id,
             buttons=dm_buttons,
+            rule_id=rule.get("_id"),
+            trigger_type=trigger_type,
         )
 
     await db.dm_logs.insert_one(
@@ -1069,7 +1113,7 @@ async def _send_rule_reply(
             "recipient_ig_id": recipient_id,
             "message_sent": reply,
             "trigger_type": trigger_type,
-            "status": "sent" if result["success"] else "failed",
+            **dm_log_fields(result),
             "sent_at": datetime.now(timezone.utc),
         }
     )
@@ -1186,6 +1230,11 @@ async def _process_webhook_payload(db, body: dict[str, Any], raw_body: bytes) ->
             for change in change_events:
                 if not isinstance(change, dict):
                     continue
+                # Comment age for Meta's 7-day private-reply rule comes
+                # from the comment's created_time, else the entry time.
+                # Stored on the event payload so an internal-retry replay
+                # judges age from the original delivery, not retry time.
+                change = {**change, "_entry_time": entry.get("time")}
                 event_key = _event_key_for_change(ig_id, change)
                 if not await _mark_event_if_new(
                     db, event_key, "change",
@@ -1350,6 +1399,8 @@ async def simulate_webhook(data: WebhookSimulateRequest, db=Depends(get_db)):
 async def sample_payloads():
     if not sandbox_active():
         raise HTTPException(status_code=404, detail="Not found")
+    # Current timestamps so simulated DMs fall inside Meta's 24h window.
+    now_s = int(datetime.now(timezone.utc).timestamp())
     return {
         "dm_keyword": {
             "entry": [
@@ -1359,7 +1410,7 @@ async def sample_payloads():
                         {
                             "sender": {"id": "<customer_ig_id>"},
                             "message": {"mid": "m_1", "text": "link bhejo"},
-                            "timestamp": 1710000000,
+                            "timestamp": now_s,
                         }
                     ],
                 }
@@ -1390,7 +1441,7 @@ async def sample_payloads():
                         {
                             "sender": {"id": "<customer_ig_id>"},
                             "message": {"mid": "m_2", "text": "interested", "is_story_reply": True},
-                            "timestamp": 1710000001,
+                            "timestamp": now_s + 1,
                         }
                     ],
                 }
@@ -1409,22 +1460,69 @@ async def handle_messaging_event(db, ig_account_id: str, messaging: dict):
         or (message_obj.get("quick_reply") or {}).get("payload")
     )
 
-    if _is_story_reply(messaging):
-        # Exclusive: a story reply must not also fire DM keyword rules
-        # (duplicate DMs for one message).
-        await handle_story_reply_event(db, ig_account_id, messaging)
-    elif has_content:
-        await handle_dm_event(db, ig_account_id, messaging)
+    sender_id = str((messaging.get("sender") or {}).get("id") or "")
+    if message_obj.get("is_echo") or not sender_id or sender_id == str(ig_account_id):
+        return
+    if not message_obj and not postback_obj:
+        # Read/delivery receipts etc. are not inbound messages: they
+        # must not open the 24h window or trigger automation.
+        return
+
+    user = await _find_user_for_ig_account(db, ig_account_id)
+    if not user:
+        return
+    user_id = str(user["_id"])
+    now = datetime.now(timezone.utc)
+    # An inbound message opens Meta's 24h messaging window for this
+    # person. Recorded on an existing contact only: creating a contact
+    # here would bypass the Free-plan contact limit checked later.
+    # (Contacts created while handling this event are stamped below.)
+    inbound_at = min(parse_event_time(messaging.get("timestamp")) or now, now)
+    await record_inbound(db, user_id, sender_id, inbound_at)
+
+    inbound_text = (
+        postback_obj.get("payload")
+        or (message_obj.get("quick_reply") or {}).get("payload")
+        or message_obj.get("text")
+        or postback_obj.get("title")
+        or ""
+    )
+    if is_opt_out_message(inbound_text):
+        await mark_opted_out(db, user_id, sender_id, inbound_at)
+        logger.info("Contact %s opted out of automation for user %s", sender_id, user_id)
+        return
+
+    contact = await db.contacts.find_one({"user_id": user_id, "ig_user_id": sender_id})
+    if contact and contact.get("opted_out"):
+        logger.info("Skipping automation for opted-out contact %s", sender_id)
+        return
+
+    with event_context(user_id=user_id, sender_id=sender_id, inbound_at=inbound_at):
+        if _is_story_reply(messaging):
+            # Exclusive: a story reply must not also fire DM keyword
+            # rules (duplicate DMs for one message).
+            await handle_story_reply_event(db, ig_account_id, messaging)
+        elif has_content:
+            await handle_dm_event(db, ig_account_id, messaging)
+
+    # Stamp last_inbound_at on a contact created while handling this
+    # event, so later follow-ups see the open 24h window too.
+    await record_inbound(db, user_id, sender_id, inbound_at)
 
 
 async def handle_change_event(db, ig_account_id: str, change: dict):
     field = str(change.get("field") or "")
     value = change.get("value") or {}
+    # Comment time for the 7-day private-reply rule: the comment's own
+    # created_time, else the webhook entry time.
+    created_at = parse_event_time(value.get("created_time")) or parse_event_time(change.get("_entry_time"))
+    comment_id = str(value.get("comment_id") or value.get("id") or "").strip() or None
 
-    if field == "comments":
-        await handle_comment_event(db, ig_account_id, value)
-    elif field == "mentions":
-        await handle_story_mention_event(db, ig_account_id, value)
+    with event_context(comment_id=comment_id, comment_created_at=created_at):
+        if field == "comments":
+            await handle_comment_event(db, ig_account_id, value)
+        elif field == "mentions":
+            await handle_story_mention_event(db, ig_account_id, value)
 
 
 async def handle_dm_event(db, ig_account_id: str, messaging: dict):
@@ -1498,15 +1596,33 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
             if (now - reprompt_at).total_seconds() >= 86400:
                 reprompt_count = 0
 
-        # If Meta explicitly indicates the user is NOT following or status cannot be confirmed
+        # released_unverified: Meta could not confirm follow status
+        # after the reprompt cap, so deliver this rule once without
+        # granting a permanent completion.
+        released_unverified = False
         if is_following is not True:
             if reprompt_count >= 2:
+                if is_following is False:
+                    # Meta says not following: stay silent until they
+                    # follow. A confirmed non-follower is never rewarded
+                    # and the gate is never marked completed.
+                    logger.info(
+                        "Follow gate reprompt limit reached (%s in 24h) for sender_id=%s and Meta reports not following. Not replying.",
+                        reprompt_count,
+                        sender_id,
+                    )
+                    await db.contacts.update_one(
+                        {"_id": contact["_id"]},
+                        {"$set": update_fields},
+                    )
+                    return
                 logger.info(
-                    "Follow gate reprompt limit reached (%s in 24h) for sender_id=%s. Letting user through.",
+                    "Follow gate reprompt limit reached (%s in 24h) for sender_id=%s and follow status unknown. Releasing rule %s once.",
                     reprompt_count,
                     sender_id,
+                    pending_rule_id,
                 )
-                # Cap reached: let the user through! Fall through to delivery below.
+                released_unverified = True
             else:
                 new_reprompt_count = reprompt_count + 1
                 update_fields["follow_gate_reprompt_count"] = new_reprompt_count
@@ -1524,12 +1640,14 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
                 reminder_msg = _build_follow_not_followed_reminder(user)
                 reminder_msg = _apply_plan_footer(reminder_msg, user_plan)
                 follow_buttons = _build_follow_buttons(user)
-                prompt_res = await InstagramService.send_dm(
-                    access_token=user["instagram_access_token"],
+                prompt_res = await send_dm_with_policy(
+                    db,
+                    user,
                     recipient_ig_id=sender_id,
                     message=reminder_msg,
-                    ig_user_id=user["instagram_user_id"],
                     buttons=follow_buttons,
+                    rule_id=pending_rule_id,
+                    trigger_type="follow_gate_reminder",
                 )
                 await db.dm_logs.insert_one(
                     {
@@ -1538,7 +1656,7 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
                         "recipient_ig_id": sender_id,
                         "message_sent": reminder_msg,
                         "trigger_type": "follow_gate_reminder",
-                        "status": "sent" if prompt_res.get("success") else "failed",
+                        **dm_log_fields(prompt_res),
                         "sent_at": now,
                     }
                 )
@@ -1562,10 +1680,11 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
                 }
             )
             if pending_rule:
-                await db.automation_rules.update_one(
-                    {"_id": pending_rule["_id"]},
-                    {"$inc": {"follow_gate_completed_count": 1}},
-                )
+                if not released_unverified:
+                    await db.automation_rules.update_one(
+                        {"_id": pending_rule["_id"]},
+                        {"$inc": {"follow_gate_completed_count": 1}},
+                    )
                 await _send_rule_reply(
                     db,
                     user,
@@ -1576,6 +1695,20 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
                 )
 
         now = datetime.now(timezone.utc)
+        if released_unverified:
+            # Not a completion: the next trigger of this rule prompts
+            # again, and completed_follow_gate_rule_ids is untouched.
+            await db.contacts.update_one(
+                {"_id": contact["_id"]},
+                {
+                    "$set": {
+                        "follow_gate_status": "released_unverified",
+                        "follow_gate_released_at": now,
+                        **update_fields,
+                    },
+                },
+            )
+            return
         await db.contacts.update_one(
             {"_id": contact["_id"]},
             {
@@ -1625,11 +1758,12 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
                     if success_msg:
                         formatted_success = success_msg.replace("{{email}}", captured_email).replace("{email}", captured_email)
                         formatted_success = _apply_plan_footer(formatted_success, user_plan)
-                        await InstagramService.send_dm(
-                            access_token=user["instagram_access_token"],
+                        await send_dm_with_policy(
+                            db,
+                            user,
                             recipient_ig_id=sender_id,
                             message=formatted_success,
-                            ig_user_id=user["instagram_user_id"],
+                            rule_id=pending_rule_id,
                         )
                     pending_trigger_raw = str(contact.get("email_capture_trigger_type") or TriggerType.COMMENT.value)
                     pending_trigger = TriggerType(pending_trigger_raw) if pending_trigger_raw in {t.value for t in TriggerType} else TriggerType.COMMENT
@@ -1646,11 +1780,12 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
         else:
             retry_msg = "Please reply with a valid email address (e.g. name@example.com) to receive your link! 📩"
             retry_msg = _apply_plan_footer(retry_msg, user_plan)
-            await InstagramService.send_dm(
-                access_token=user["instagram_access_token"],
+            await send_dm_with_policy(
+                db,
+                user,
                 recipient_ig_id=sender_id,
                 message=retry_msg,
-                ig_user_id=user["instagram_user_id"],
+                rule_id=pending_rule_id,
             )
             return
 
@@ -1693,11 +1828,12 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
                     if success_msg:
                         formatted_success = success_msg.replace("{{phone}}", captured_phone).replace("{phone}", captured_phone)
                         formatted_success = _apply_plan_footer(formatted_success, user_plan)
-                        await InstagramService.send_dm(
-                            access_token=user["instagram_access_token"],
+                        await send_dm_with_policy(
+                            db,
+                            user,
                             recipient_ig_id=sender_id,
                             message=formatted_success,
-                            ig_user_id=user["instagram_user_id"],
+                            rule_id=pending_rule_id,
                         )
                     pending_trigger_raw = str(contact.get("phone_capture_trigger_type") or TriggerType.COMMENT.value)
                     pending_trigger = TriggerType(pending_trigger_raw) if pending_trigger_raw in {t.value for t in TriggerType} else TriggerType.COMMENT
@@ -1715,11 +1851,12 @@ async def handle_dm_event(db, ig_account_id: str, messaging: dict):
         else:
             retry_msg = "Please reply with a valid phone or WhatsApp number to receive your details! 📱"
             retry_msg = _apply_plan_footer(retry_msg, user_plan)
-            await InstagramService.send_dm(
-                access_token=user["instagram_access_token"],
+            await send_dm_with_policy(
+                db,
+                user,
                 recipient_ig_id=sender_id,
                 message=retry_msg,
-                ig_user_id=user["instagram_user_id"],
+                rule_id=pending_rule_id,
             )
             return
 
@@ -1836,7 +1973,13 @@ async def handle_story_mention_event(db, ig_account_id: str, value: dict):
     target_rule = rules[0]
     matched_kw = (target_rule.get("keywords") or ["story_mention"])[0]
     await db.automation_rules.update_one({"_id": target_rule["_id"]}, {"$inc": {"triggers_count": 1}})
-    await _send_rule_reply(db, user, sender_id, target_rule, TriggerType.STORY_MENTION, matched_keyword=matched_kw)
+    # A story mention is not an inbound DM, so it does not open the 24h
+    # window: deliver as the one private reply to the mention comment.
+    mention_comment_id = str(value.get("comment_id") or "").strip() or None
+    await _send_rule_reply(
+        db, user, sender_id, target_rule, TriggerType.STORY_MENTION,
+        matched_keyword=matched_kw, comment_id=mention_comment_id,
+    )
 
 async def handle_story_reply_event(db, ig_account_id: str, messaging: dict):
     sender_id = (messaging.get("sender") or {}).get("id")
@@ -1912,6 +2055,12 @@ async def handle_comment_event(db, ig_account_id: str, value: dict):
 
     user = await _find_user_for_ig_account(db, ig_account_id)
     if not user:
+        return
+
+    commenter_contact = await db.contacts.find_one({"user_id": str(user["_id"]), "ig_user_id": commenter_id})
+    if commenter_contact and commenter_contact.get("opted_out"):
+        # Opted out: no private reply and no public comment reply.
+        logger.info("Skipping comment automation for opted-out contact %s", commenter_id)
         return
 
     our_account_ids = {str(ig_account_id)}

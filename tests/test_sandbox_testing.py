@@ -612,3 +612,39 @@ def test_dev_simulate_available_only_in_sandbox(sandbox_client):
     resp = client.post("/webhook/dev/simulate", json={"payload": {"entry": []}})
     assert resp.status_code == 200
     assert client.get("/webhook/dev/sample-payload").status_code == 200
+
+
+def test_instagram_simulator_stop_opt_out_blocks_comment_dm(sandbox_client):
+    """Sandbox simulate still delivers, and STOP via the simulator opts
+    the contact out so a later simulated comment sends no DM."""
+    client, db = sandbox_client
+    assert _test_login(client, "pro@test1234.com").status_code == 200
+
+    # Baseline: simulated comment -> private-reply DM is delivered/logged.
+    resp = client.post("/sandbox/instagram/simulate", json={
+        "event_type": "comment", "text": "LINK please",
+        "commenter_id": "sandbox_fan_stop",
+    }, headers=_csrf(client))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["recent_dm_logs"]
+    logs_before = len(db.dm_logs.docs)
+    assert logs_before >= 1
+
+    # STOP as a simulated DM opts the contact out (no reply to STOP).
+    resp = client.post("/sandbox/instagram/simulate", json={
+        "event_type": "dm", "text": "STOP", "commenter_id": "sandbox_fan_stop",
+    }, headers=_csrf(client))
+    assert resp.status_code == 200, resp.text
+    assert len(db.dm_logs.docs) == logs_before
+    pro = asyncio.run(db.users.find_one({"email": "pro@test1234.com"}))
+    contact = asyncio.run(db.contacts.find_one(
+        {"user_id": str(pro["_id"]), "ig_user_id": "sandbox_fan_stop"}))
+    assert contact and contact.get("opted_out") is True
+
+    # A later simulated comment from the same person sends nothing.
+    resp = client.post("/sandbox/instagram/simulate", json={
+        "event_type": "comment", "text": "LINK again",
+        "commenter_id": "sandbox_fan_stop",
+    }, headers=_csrf(client))
+    assert resp.status_code == 200, resp.text
+    assert len(db.dm_logs.docs) == logs_before
