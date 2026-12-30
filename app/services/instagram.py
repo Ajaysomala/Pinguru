@@ -21,6 +21,29 @@ METADATA_IPS = {
 }
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
+
+def _bearer(token: str) -> dict[str, str]:
+    """Auth header for Graph data calls (empty when IG_TOKEN_IN_HEADER is false).
+
+    Tokens travel in the Authorization header, never in the URL, so they
+    cannot leak into httpx/proxy/access logs. The token grant endpoints
+    (exchange_code_for_token, refresh_long_lived_token) are the exception:
+    Meta's contract for those takes access_token/client_secret as request
+    parameters, so they keep parameters and rely on log redaction plus the
+    httpx/httpcore loggers being held at WARNING (see app.main).
+    """
+    if settings.IG_TOKEN_IN_HEADER:
+        return {"Authorization": f"Bearer {token}"}
+    return {}
+
+
+def _token_param(token: str) -> dict[str, str]:
+    """access_token parameter, only used when IG_TOKEN_IN_HEADER is false."""
+    if settings.IG_TOKEN_IN_HEADER:
+        return {}
+    return {"access_token": token}
+
+
 class InstagramTokenExpiredError(Exception):
     """Raised when Instagram Graph API returns error code 190 or 102 indicating expired or revoked token."""
     def __init__(self, error_message: str = "Instagram token expired or invalid", error_code: int = 190):
@@ -207,10 +230,7 @@ class InstagramService:
         endpoint_id = ig_user_id or "me"
         url = f"{BASE_GRAPH_IG}/{endpoint_id}/messages"
         recipient_payload = {"comment_id": comment_id} if comment_id else {"id": recipient_ig_id}
-        payload: dict = {
-            "recipient": recipient_payload,
-            "access_token": access_token,
-        }
+        payload: dict = {"recipient": recipient_payload, **_token_param(access_token)}
         message_payload: dict = {}
         if buttons:
             message_payload["attachment"] = {
@@ -235,7 +255,7 @@ class InstagramService:
         payload["message"] = message_payload
         logger.info("Sending Instagram DM request (has_buttons=%s, comment_id=%s)", bool(buttons), comment_id)
         try:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=_bearer(access_token)) as client:
                 resp = await client.post(url, json=payload)
         except httpx.RequestError:
             logger.exception("Instagram DM request failed")
@@ -253,7 +273,7 @@ class InstagramService:
                 logger.info("Retrying DM request via /me/messages fallback")
                 fallback_url = f"{BASE_GRAPH_IG}/me/messages"
                 try:
-                    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=_bearer(access_token)) as client:
                         resp_fallback = await client.post(fallback_url, json=payload)
                     if resp_fallback.status_code == 200:
                         try:
@@ -302,12 +322,9 @@ class InstagramService:
             return None
 
         url = f"{BASE_GRAPH_IG}/{ig_account_id}"
-        params = {
-            "fields": "id,username,name",
-            "access_token": token,
-        }
+        params = {"fields": "id,username,name", **_token_param(token)}
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0), headers=_bearer(token)) as client:
                 resp = await client.get(url, params=params)
             if resp.status_code == 200:
                 data = _safe_json(resp)
@@ -329,19 +346,16 @@ class InstagramService:
         url = f"{BASE_GRAPH_IG}/me"
         params = {
             "fields": "id,name,username,user_id,profile_picture_url,account_type,followers_count",
-            "access_token": access_token,
+            **_token_param(access_token),
         }
         try:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=_bearer(access_token)) as client:
                 resp = await client.get(url, params=params)
                 if resp.status_code == 200:
                     return _safe_json(resp)
                 # Fallback to basic fields if extended fields are unsupported on this node
                 logger.info("Extended profile fetch returned %s, falling back to basic fields", resp.status_code)
-                fallback_resp = await client.get(url, params={
-                    "fields": "id,name,username,user_id",
-                    "access_token": access_token,
-                })
+                fallback_resp = await client.get(url, params={"fields": "id,name,username,user_id", **_token_param(access_token)})
                 if fallback_resp.status_code == 200:
                     return _safe_json(fallback_resp)
                 return {}
@@ -362,14 +376,14 @@ class InstagramService:
         url = f"{BASE_GRAPH_IG}/{instagram_scoped_user_id}"
         params = {
             "fields": "name,username,is_user_follow_business",
-            "access_token": decrypted,
+            **_token_param(decrypted),
         }
         try:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=_bearer(decrypted)) as client:
                 resp = await client.get(url, params=params)
                 if resp.status_code == 400:
                     # Fallback to name,username if is_user_follow_business is not supported on this node
-                    retry_resp = await client.get(url, params={"fields": "name,username", "access_token": decrypted})
+                    retry_resp = await client.get(url, params={"fields": "name,username", **_token_param(decrypted)})
                     if retry_resp.status_code == 200:
                         return _safe_json(retry_resp)
 
@@ -396,12 +410,12 @@ class InstagramService:
         url = f"{BASE_GRAPH_FB}/me/accounts"
         params = {
             "fields": "instagram_business_account{id,username}",
-            "access_token": decrypted,
+            **_token_param(decrypted),
         }
         preferred = (preferred_username or "").strip().lower()
 
         try:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=_bearer(decrypted)) as client:
                 resp = await client.get(url, params=params)
             if resp.status_code != 200:
                 logger.warning("Instagram business account lookup returned %s", resp.status_code)
@@ -449,10 +463,10 @@ class InstagramService:
         params = {
             "fields": "id,caption,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp",
             "limit": limit,
-            "access_token": decrypted,
+            **_token_param(decrypted),
         }
         try:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=_bearer(decrypted)) as client:
                 resp = await client.get(url, params=params)
             if resp.status_code != 200:
                 body_sample = resp.text[:300]
@@ -581,11 +595,8 @@ class InstagramService:
             logger.info("Sandbox comment reply simulated (no Meta call) comment_id=%s", comment_id)
             return {"success": True, "sandbox": True}
         try:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                resp = await client.post(url, data={
-                    "message": message,
-                    "access_token": decrypted,
-                })
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=_bearer(decrypted)) as client:
+                resp = await client.post(url, data={"message": message, **_token_param(decrypted)})
             return _safe_json(resp)
         except httpx.RequestError:
             logger.exception("Instagram comment reply failed")
@@ -609,21 +620,15 @@ class InstagramService:
         fields_with_mentions = "messages,comments,messaging_postbacks,mentions"
         fields_fallback = "messages,comments,messaging_postbacks"
         try:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                resp = await client.post(url, params={
-                    "subscribed_fields": fields_with_mentions,
-                    "access_token": token,
-                })
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=_bearer(token)) as client:
+                resp = await client.post(url, params={"subscribed_fields": fields_with_mentions, **_token_param(token)})
                 if resp.status_code == 200:
                     data = _safe_json(resp)
                     return bool(data.get("success") is True or data.get("data") is not None or resp.status_code == 200)
 
                 # Retry without mentions if first call fails (e.g. mentions unsupported on this node)
                 logger.info("Subscribed apps with mentions returned %s: %s; retrying with fallback fields", resp.status_code, resp.text[:200])
-                resp_fallback = await client.post(url, params={
-                    "subscribed_fields": fields_fallback,
-                    "access_token": token,
-                })
+                resp_fallback = await client.post(url, params={"subscribed_fields": fields_fallback, **_token_param(token)})
                 if resp_fallback.status_code == 200:
                     data = _safe_json(resp_fallback)
                     return bool(data.get("success") is True or data.get("data") is not None or resp_fallback.status_code == 200)
@@ -645,8 +650,8 @@ class InstagramService:
 
         url = f"{BASE_GRAPH_IG}/me/permissions"
         try:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                resp = await client.get(url, params={"access_token": token})
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=_bearer(token)) as client:
+                resp = await client.get(url, params=_token_param(token))
             if resp.status_code == 200:
                 payload = _safe_json(resp)
                 granted = [

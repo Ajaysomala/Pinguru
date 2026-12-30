@@ -1,3 +1,18 @@
+import logging
+
+from app.log_redaction import install_log_redaction
+
+logging.basicConfig(level=logging.INFO)
+# Redact credentials from every log record, installed before the app modules
+# below are imported so import-time logging is covered too.
+install_log_redaction()
+# httpx logs every request URL at INFO. Token exchange/refresh calls still
+# carry tokens in the query string (Meta's grant endpoints require it), so
+# keep these loggers at WARNING; redaction above is the backstop.
+for _noisy_logger in ("httpx", "httpcore"):
+    logging.getLogger(_noisy_logger).setLevel(logging.WARNING)
+logger = logging.getLogger(__name__)
+
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,10 +26,6 @@ from app.services.token_refresh import token_refresh_background_loop
 from app.security import limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
-import logging
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 SAFE_HTTP_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
 CSRF_EXEMPT_PATHS = {
     "/auth/logout",
