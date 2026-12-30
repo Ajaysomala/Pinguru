@@ -279,9 +279,13 @@ def test_bearer_client_exempt_from_csrf_even_with_cookie(client):
     assert response.status_code != 403
 
 
-def test_webhooks_exempt_from_csrf_and_origin(client):
+def test_webhooks_exempt_from_csrf_and_origin(client, monkeypatch):
     # Stray session cookie + foreign Origin must not block signature
     # verification on any webhook; the signature check decides.
+    # CI runs with DISABLE_WEBHOOK_SIGNATURE=true, so force signature
+    # verification on here to make the invalid-signature assertions
+    # deterministic.
+    monkeypatch.setattr(settings, "DISABLE_WEBHOOK_SIGNATURE", False)
     cookies = {"pg_token": "dummy", "pg_csrf": "csrf_value"}
     headers = {"Origin": "https://evil.example"}
 
