@@ -67,6 +67,10 @@ class Settings(BaseSettings):
     ENCRYPTION_KEY: str
     admin_api_key: str = ""
     ADMIN_EMAIL: str = ""
+    # Where admin alert emails go (defaults to ADMIN_EMAIL). Optional:
+    # alerts are always stored in admin_alerts; email is best-effort and
+    # never required at startup.
+    ADMIN_ALERT_EMAIL: str = ""
     ADMIN_PASSWORD_HASH: str = ""
     ADMIN_RECOVERY_EMAIL: str = ""
     GOOGLE_CLIENT_ID: str = ""

@@ -367,6 +367,7 @@ def build_razorpay_event(
         "subscription.cancelled": "cancelled",
         "subscription.completed": "completed",
         "subscription.expired": "expired",
+        "subscription.pending": "pending",
     }
     now = _utcnow()
     entity: dict[str, Any] = {
@@ -383,6 +384,21 @@ def build_razorpay_event(
             "sandbox": "true",
         },
     }
+    if event_type == "payment.failed":
+        return {
+            "entity": "event",
+            "account_id": "acc_sandbox",
+            "event": event_type,
+            "contains": ["payment"],
+            "payload": {"payment": {"entity": {
+                "id": f"pay_sandbox_{secrets.token_hex(6)}",
+                "subscription_id": subscription_id,
+                "status": "failed",
+                "error_code": "BAD_REQUEST_ERROR",
+                "notes": entity["notes"],
+            }}},
+            "created_at": int(now.timestamp()),
+        }
     return {
         "entity": "event",
         "account_id": "acc_sandbox",

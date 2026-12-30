@@ -56,6 +56,8 @@ SIMULATABLE_BILLING_EVENTS = {
     "subscription.cancelled",
     "subscription.completed",
     "subscription.expired",
+    "subscription.pending",
+    "payment.failed",
 }
 
 
@@ -244,7 +246,7 @@ async def sandbox_pay(
         user_id=user["_id"], ip=_client_ip(request),
         meta={"plan": pending_plan.value, "billing_cycle": billing_cycle},
     )
-    status = await get_billing_status(user=refreshed)
+    status = await get_billing_status(user=refreshed, db=db)
     return {"status": "paid", "provider": "sandbox", "billing": status}
 
 
@@ -315,7 +317,7 @@ async def simulate_billing_webhook(
         "status": "simulated",
         "event_type": event_type,
         "handler_result": result,
-        "billing": await get_billing_status(user=refreshed),
+        "billing": await get_billing_status(user=refreshed, db=db),
     }
 
 

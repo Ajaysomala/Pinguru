@@ -34,6 +34,7 @@ async def _create_indexes(db) -> None:
     await _safe_create_index(db.users, "instagram_user_id", sparse=True)
     await _safe_create_index(db.users, "instagram_account_ids", sparse=True)
     await _safe_create_index(db.users, "razorpay_subscription_id", sparse=True)
+    await _safe_create_index(db.users, "pending_razorpay_subscription_id", sparse=True)
     await _safe_create_index(db.users, [("created_at", DESCENDING)])
     await _safe_create_index(
         db.users, [("ig_connection_status", ASCENDING), ("ig_token_expires_at", ASCENDING)]
@@ -117,6 +118,13 @@ async def _create_indexes(db) -> None:
         db.dm_retry_queue, "created_at", expireAfterSeconds=14 * 86400
     )
     await _safe_create_index(db.dm_logs, "retry_job_id", sparse=True)
+
+    # ── admin_alerts (billing money alerts; see routes/billing.py) ────
+    await _safe_create_index(
+        db.admin_alerts,
+        [("type", ASCENDING), ("resolved", ASCENDING), ("created_at", DESCENDING)],
+    )
+    await _safe_create_index(db.admin_alerts, [("created_at", DESCENDING)])
 
     # ── data_deletion_requests ─────────────────────────────────────────────────
     await _safe_create_index(db.data_deletion_requests, "confirmation_code", unique=True)
