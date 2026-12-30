@@ -87,7 +87,8 @@ fires a Razorpay-style event through the real handler:
 Supported: `subscription.activated`, `subscription.charged`,
 `subscription.halted`, `subscription.paused`, `subscription.resumed`,
 `subscription.cancelled`, `subscription.completed`,
-`subscription.expired`. Optional `plan` / `billing_cycle` for activation
+`subscription.expired`, `subscription.pending` (past_due, access kept),
+`payment.failed` (past_due + `last_payment_failed_at`). Optional `plan` / `billing_cycle` for activation
 without a pending checkout. Typical QA sequence: `charged` (renewal) →
 `halted` (plan drops to Free, subscription id kept) → `resumed` (plan
 restored) → `cancelled` (Free, subscription tombstoned against replays).

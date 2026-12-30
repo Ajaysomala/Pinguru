@@ -411,11 +411,11 @@ def test_new_purchase_after_halted_cancels_old_subscription(monkeypatch):
     monkeypatch.setattr(settings, "RAZORPAY_WEBHOOK_SECRET", "test_secret_123")
     cancelled = []
 
-    async def fake_cancel(sub_id):
+    async def fake_cancel(sub_id, attempts=3):
         cancelled.append(sub_id)
-        return True
+        return True, "cancelled"
 
-    monkeypatch.setattr(billing, "_cancel_razorpay_subscription", fake_cancel)
+    monkeypatch.setattr(billing, "_cancel_razorpay_subscription_detailed", fake_cancel)
     user_id = ObjectId()
     user = {
         "_id": user_id, "email": "a@b.com", "plan": "free",
@@ -449,7 +449,8 @@ def test_superseded_cancel_failure_retained_for_retry(monkeypatch):
 
     monkeypatch.setattr(settings, "RAZORPAY_WEBHOOK_SECRET", "test_secret_123")
     monkeypatch.setattr(
-        billing, "_cancel_razorpay_subscription", AsyncMock(return_value=False))
+        billing, "_cancel_razorpay_subscription_detailed",
+        AsyncMock(return_value=(False, "status=500")))
     user_id = ObjectId()
     user = {
         "_id": user_id, "email": "a@b.com", "plan": "starter",
@@ -469,7 +470,8 @@ def test_superseded_cancel_failure_retained_for_retry(monkeypatch):
         assert user["superseded_razorpay_subscription_ids"] == ["sub_old"]
 
         monkeypatch.setattr(
-            billing, "_cancel_razorpay_subscription", AsyncMock(return_value=True))
+            billing, "_cancel_razorpay_subscription_detailed",
+            AsyncMock(return_value=(True, "cancelled")))
         remaining = await billing._retry_superseded_cancellations(db, user)
         assert remaining == []
         assert user["superseded_razorpay_subscription_ids"] == []

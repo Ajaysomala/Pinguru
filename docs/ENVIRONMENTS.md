@@ -87,7 +87,8 @@ secrets into staging/dev:
    webhook secret. Subscribe to `subscription.activated`,
    `subscription.charged`, `subscription.halted`, `subscription.paused`,
    `subscription.resumed`, `subscription.cancelled`,
-   `subscription.completed`, `subscription.expired`.
+   `subscription.completed`, `subscription.expired`,
+   `subscription.pending`, and `payment.failed` (past_due handling).
 7. Smoke test: `GET /health`, `GET /sandbox/status` (200 on staging,
    404 on prod), test-login as `pro@test1234.com`, simulate a comment.
 

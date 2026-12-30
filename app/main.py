@@ -22,6 +22,7 @@ import asyncio
 from app.config import sandbox_active, settings, validate_startup_config
 from app.database import connect_db, disconnect_db, get_db
 from app.routes import webhook, auth, automation, dashboard, plans, admin, contacts, billing, sandbox, whatsapp
+from app.routes.billing import billing_pending_expiry_background_loop
 from app.services.dm_delivery import dm_retry_background_loop
 from app.services.token_refresh import token_refresh_background_loop
 from app.security import limiter
@@ -65,12 +66,16 @@ async def lifespan(app: FastAPI):
     # dm_retry_queue; jobs are claimed atomically, so running this in
     # every instance is safe.
     dm_retry_task = asyncio.create_task(dm_retry_background_loop())
+    # Expires/promotes pending Razorpay upgrades after 60 minutes
+    # (Razorpay-checked), so a missed webhook cannot double-bill or
+    # strand a paid upgrade. Idempotent across instances.
+    billing_expiry_task = asyncio.create_task(billing_pending_expiry_background_loop())
     try:
         yield
     finally:
-        for task in (refresh_task, dm_retry_task):
+        for task in (refresh_task, dm_retry_task, billing_expiry_task):
             task.cancel()
-        for task in (refresh_task, dm_retry_task):
+        for task in (refresh_task, dm_retry_task, billing_expiry_task):
             try:
                 await task
             except asyncio.CancelledError:
