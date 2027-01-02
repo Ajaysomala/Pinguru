@@ -28,12 +28,20 @@ class RedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if getattr(record, "_pg_redacted", False):
             return True
-        try:
-            message = record.getMessage()
-        except Exception:
-            message = str(record.msg)
-        record.msg = redact(message)
-        record.args = None
+        if record.name == "uvicorn.access" and isinstance(record.args, tuple) and record.args:
+            # Uvicorn's access formatter unpacks record.args itself (client,
+            # method, path, HTTP version, status), so they must stay a tuple of
+            # the same length. Redact each text value instead.
+            record.args = tuple(
+                redact(arg) if isinstance(arg, str) else arg for arg in record.args
+            )
+        else:
+            try:
+                message = record.getMessage()
+            except Exception:
+                message = str(record.msg)
+            record.msg = redact(message)
+            record.args = None
         if record.exc_info and not record.exc_text:
             record.exc_text = redact(logging.Formatter().formatException(record.exc_info))
         elif record.exc_text:

@@ -180,3 +180,25 @@ def test_token_grant_endpoints_keep_parameters_but_logs_are_redacted(captured_re
     logging.getLogger("httpx").info("HTTP Request: GET %s", request.url)
     assert TOKEN not in caplog.text
     assert "[REDACTED]" in caplog.text
+
+
+def test_uvicorn_access_log_still_formats_and_redacts():
+    import logging
+
+    from uvicorn.logging import AccessFormatter
+
+    from app.log_redaction import RedactingFilter
+
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, __file__, 1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:5000", "GET", "/webhook/instagram?hub.verify_token=topsecret&x=1", "1.1", 200),
+        None,
+    )
+    RedactingFilter().filter(record)
+    line = AccessFormatter(
+        '%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False
+    ).format(record)
+    assert "topsecret" not in line
+    assert "x=1" in line
+    assert "127.0.0.1:5000" in line and "200 OK" in line
