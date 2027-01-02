@@ -59,24 +59,63 @@ def _normalize_requested_plan(plan_value: str) -> PlanType:
     return get_plan_type(value)
 
 
+_BILLING_CYCLE_ALIASES = {
+    "month": "monthly",
+    "monthly": "monthly",
+    "quarter": "quarterly",
+    "quarterly": "quarterly",
+    "qtr": "quarterly",
+    "year": "yearly",
+    "yearly": "yearly",
+    "annual": "yearly",
+    "annually": "yearly",
+}
+
+
+def _valid_billing_cycle(value: Any) -> str | None:
+    """Normalized cycle, or None when missing/unrecognized (so callers
+    can fall through to the next source instead of assuming monthly)."""
+    if not value:
+        return None
+    return _BILLING_CYCLE_ALIASES.get(str(value).strip().lower())
+
+
 def _normalize_billing_cycle(value: str | None, *, strict: bool = False) -> str:
-    normalized = (value or "monthly").strip().lower()
-    aliases = {
-        "month": "monthly",
-        "monthly": "monthly",
-        "quarter": "quarterly",
-        "quarterly": "quarterly",
-        "qtr": "quarterly",
-        "year": "yearly",
-        "yearly": "yearly",
-        "annual": "yearly",
-        "annually": "yearly",
-    }
-    if normalized not in aliases:
-        if strict:
+    cycle = _valid_billing_cycle(value)
+    if cycle is None:
+        if strict and value:
             raise HTTPException(status_code=400, detail="Invalid billing cycle")
         return "monthly"
-    return aliases[normalized]
+    return cycle
+
+
+def _resolve_billing_cycle(
+    notes_cycle: Any = None, user_doc: dict[str, Any] | None = None
+) -> str:
+    """Cycle resolution order: webhook notes -> pending checkout cycle
+    -> stored current cycle -> last paid cycle (preserved across a
+    halted/paused downgrade) -> monthly. Previously a missing notes
+    cycle silently defaulted to monthly, breaking quarterly/yearly
+    restores."""
+    user_doc = user_doc or {}
+    for candidate in (
+        notes_cycle,
+        user_doc.get("pending_plan_billing_cycle"),
+        user_doc.get("billing_cycle"),
+        user_doc.get("last_billing_cycle"),
+    ):
+        cycle = _valid_billing_cycle(candidate)
+        if cycle:
+            return cycle
+    return "monthly"
+
+
+def _is_production_environment() -> bool:
+    # Unknown environments fail closed as production (app/config.py);
+    # only the named non-production environments are permissive.
+    return str(getattr(settings, "ENVIRONMENT", "production") or "production").strip().lower() not in {
+        "development", "staging", "test",
+    }
 
 
 def _resolve_razorpay_plan_id(plan: PlanType, billing_cycle: str) -> str:
@@ -133,8 +172,17 @@ UPGRADE_PRORATION_NOTICE = (
     "prorated, credited or refunded."
 )
 _TERMINAL_SUBSCRIPTION_STATES = {"cancelled", "completed", "expired"}
-# Razorpay states meaning the customer completed payment/mandate.
-_PAID_SUBSCRIPTION_STATES = {"active", "authenticated", "charged"}
+# Razorpay states meaning money actually moved / the subscription is
+# live. "authenticated" is mandate-only (no charge yet): it must NOT
+# promote a pending checkout to a paid plan or cancel the replaced
+# plan; the pending checkout is kept for the next sweep/webhook.
+_PAID_SUBSCRIPTION_STATES = {"active", "charged"}
+_AUTHENTICATED_SUBSCRIPTION_STATE = "authenticated"
+# Grace after current_end before an overdue paid plan is expired
+# locally. Razorpay retries a failed renewal charge for several days
+# (subscription.pending -> halted); 7 days covers that retry window
+# while still bounding entitlement when a terminal webhook is lost.
+OVERDUE_GRACE_DAYS = 7
 # States meaning the checkout was never paid and can safely be cancelled.
 _UNPAID_SUBSCRIPTION_STATES = {"created", "pending", "unpaid"}
 _CANCEL_ATTEMPTS = 3
@@ -151,7 +199,71 @@ def upgrade_notice_for(billing_status: dict[str, Any]) -> str | None:
     return None
 
 
-EMAILED_ALERT_TYPES = {"razorpay_cancel_failed", "unmatched_subscription_activation"}
+EMAILED_ALERT_TYPES = {
+    "razorpay_cancel_failed",
+    "unmatched_subscription_activation",
+    "unknown_subscription_charged",
+    "razorpay_plan_id_mismatch",
+}
+
+
+def _coerce_datetime(value: Any) -> datetime | None:
+    """Epoch seconds / ISO string / datetime -> aware UTC datetime."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, (int, float)) or (isinstance(value, str) and value.strip().isdigit()):
+        try:
+            return datetime.fromtimestamp(int(value), tz=timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _entity_period_fields(
+    entity: dict[str, Any] | None,
+    *,
+    event_created_at: datetime | None = None,
+    charged: bool = False,
+) -> dict[str, Any]:
+    """Period dates from a Razorpay subscription entity.
+
+    Always returns all four keys (None when the entity lacks them) so
+    a promotion clears stale dates from a replaced subscription
+    instead of inheriting its period. last_charged comes from the
+    event/payment timestamp, not processing time, when known.
+    """
+    entity = entity or {}
+    last_charged = None
+    if charged:
+        last_charged = (
+            event_created_at
+            or _coerce_datetime(entity.get("current_start"))
+            or datetime.now(timezone.utc)
+        )
+    return {
+        "subscription_current_start": _coerce_datetime(entity.get("current_start")),
+        "subscription_current_end": _coerce_datetime(entity.get("current_end")),
+        "subscription_next_charge_at": _coerce_datetime(entity.get("charge_at")),
+        "subscription_last_charged_at": last_charged,
+    }
+
+
+def _cleared_period_fields() -> dict[str, Any]:
+    """Period dates cleared on downgrade; last_charged_at is kept as
+    history (it does not grant entitlement)."""
+    return {
+        "subscription_current_start": None,
+        "subscription_current_end": None,
+        "subscription_next_charge_at": None,
+    }
 
 
 async def _write_admin_alert(db, alert_type: str, **fields: Any) -> None:
@@ -304,9 +416,18 @@ async def _enforce_rule_limit(db, user_id: Any, plan: PlanType) -> None:
             pass
         active = await cursor.to_list(10000)
         excess = active[int(limit):]
+        now = datetime.now(timezone.utc)
         for rule in excess:
             await rules_col.update_one(
-                {"_id": rule.get("_id")}, {"$set": {"is_active": False}}
+                {"_id": rule.get("_id")},
+                {"$set": {
+                    "is_active": False,
+                    # Marked so a later upgrade/restore can reactivate
+                    # exactly these; manually deactivated rules have
+                    # no marker and are never touched.
+                    "auto_deactivated_by_billing": True,
+                    "auto_deactivated_at": now,
+                }},
             )
         if excess:
             logger.info(
@@ -315,6 +436,51 @@ async def _enforce_rule_limit(db, user_id: Any, plan: PlanType) -> None:
             )
     except Exception:
         logger.exception("Failed to enforce rule limit for user=%s", user_id)
+
+
+async def _restore_auto_deactivated_rules(db, user_id: Any, plan: PlanType) -> int:
+    """Reactivate billing-deactivated rules up to the new plan limit
+    (oldest first), clearing the marker. Returns how many restored."""
+    rules_col = getattr(db, "automation_rules", None)
+    if rules_col is None:
+        return 0
+    limit = get_plan_limits(plan).get("rules")
+    try:
+        active = await rules_col.find(
+            {"user_id": str(user_id), "is_active": True}
+        ).to_list(10000)
+        slots = None if limit is None else max(0, int(limit) - len(active))
+        if slots == 0:
+            return 0
+        cursor = rules_col.find({
+            "user_id": str(user_id),
+            "is_active": False,
+            "auto_deactivated_by_billing": True,
+        })
+        try:
+            cursor = cursor.sort("created_at", 1)
+        except Exception:
+            pass
+        marked = await cursor.to_list(10000)
+        to_restore = marked if slots is None else marked[:slots]
+        for rule in to_restore:
+            await rules_col.update_one(
+                {"_id": rule.get("_id")},
+                {"$set": {
+                    "is_active": True,
+                    "auto_deactivated_by_billing": False,
+                    "auto_deactivated_at": None,
+                }},
+            )
+        if to_restore:
+            logger.info(
+                "Restored %d billing-deactivated rules for user=%s on %s",
+                len(to_restore), user_id, plan.value,
+            )
+        return len(to_restore)
+    except Exception:
+        logger.exception("Failed to restore rules for user=%s", user_id)
+        return 0
 
 
 async def _retry_superseded_cancellations(db, user: dict[str, Any]) -> list[str]:
@@ -430,6 +596,9 @@ async def _promote_subscription(
     billing_cycle: str,
     sub_id: str,
     entity: dict[str, Any] | None = None,
+    *,
+    event_created_at: datetime | None = None,
+    charged: bool = False,
 ) -> None:
     """Make ``sub_id`` the user's current subscription, then cancel the
     subscription it replaced (with retries + admin alert on failure).
@@ -462,15 +631,15 @@ async def _promote_subscription(
         "pending_cancellation_subscription_id": None,
         "subscription_status": entity_status if entity_status in _PAID_SUBSCRIPTION_STATES else "active",
         "superseded_razorpay_subscription_ids": superseded_ids,
+        "last_billing_cycle": billing_cycle,
+        # Period dates from the new entity; missing ones clear stale
+        # dates inherited from the replaced subscription.
+        **_entity_period_fields(
+            entity, event_created_at=event_created_at, charged=charged
+        ),
     }
-    if entity.get("current_end"):
-        try:
-            update_set["subscription_current_end"] = datetime.fromtimestamp(
-                int(entity["current_end"]), tz=timezone.utc
-            )
-        except (TypeError, ValueError, OverflowError):
-            pass
     await db.users.update_one({"_id": user_doc["_id"]}, {"$set": update_set})
+    await _restore_auto_deactivated_rules(db, user_doc["_id"], plan_enum)
     if superseded_ids:
         await _retry_superseded_cancellations(
             db,
@@ -497,19 +666,14 @@ async def _clear_stale_pending_checkout(db, user: dict[str, Any]) -> bool:
     pending_plan = user.get("pending_plan")
     if pending_plan not in {PlanType.Starter.value, PlanType.Pro.value}:
         return False
-    initiated_at = user.get("checkout_initiated_at")
-    if not initiated_at:
-        return False
-    if isinstance(initiated_at, str):
-        try:
-            initiated_at = datetime.fromisoformat(initiated_at)
-        except ValueError:
+    # Missing/corrupt checkout_initiated_at (legacy rows, partial
+    # writes) is treated as stale and goes through the Razorpay check
+    # below; previously it blocked the pending slot forever.
+    initiated_at = _coerce_datetime(user.get("checkout_initiated_at"))
+    if initiated_at is not None:
+        age_minutes = (datetime.now(timezone.utc) - initiated_at).total_seconds() / 60
+        if age_minutes <= PENDING_CHECKOUT_TTL_MINUTES:
             return False
-    if initiated_at.tzinfo is None:
-        initiated_at = initiated_at.replace(tzinfo=timezone.utc)
-    age_minutes = (datetime.now(timezone.utc) - initiated_at).total_seconds() / 60
-    if age_minutes <= PENDING_CHECKOUT_TTL_MINUTES:
-        return False
 
     pending_sub_id = _pending_subscription_id(user)
     if not pending_sub_id:
@@ -542,6 +706,15 @@ async def _clear_stale_pending_checkout(db, user: dict[str, Any]) -> bool:
         )
         return False
     status = str(entity.get("status") or "").lower()
+    if status == _AUTHENTICATED_SUBSCRIPTION_STATE:
+        # Mandate authorized but not charged: not paid. Keep the
+        # pending checkout (and the current plan) for the next sweep;
+        # do not promote and do not cancel the replaced plan.
+        logger.info(
+            "Pending subscription %s for user=%s is authenticated only; "
+            "keeping pending until charged", pending_sub_id, str(user.get("_id")),
+        )
+        return False
     if status in _PAID_SUBSCRIPTION_STATES:
         return await _promote_paid_pending(db, user, pending_sub_id, entity)
     if status in _UNPAID_SUBSCRIPTION_STATES:
@@ -590,10 +763,9 @@ async def _promote_paid_pending(
     """
     notes = entity.get("notes") if isinstance(entity.get("notes"), dict) else {}
     plan_enum = get_plan_type(user.get("pending_plan") or "")
-    billing_cycle = _normalize_billing_cycle(user.get("pending_plan_billing_cycle"))
     if notes.get("plan"):
         plan_enum = get_plan_type(str(notes["plan"]))
-        billing_cycle = _normalize_billing_cycle(notes.get("billing_cycle") or billing_cycle)
+    billing_cycle = _resolve_billing_cycle(notes.get("billing_cycle"), user)
     notes_user = str(notes.get("user_id") or "")
     entity_plan_id = str(entity.get("plan_id") or "")
     expected_plan_id = (
@@ -605,6 +777,9 @@ async def _promote_paid_pending(
         or (notes_user and notes_user != str(user["_id"]))
         or (entity_plan_id and expected_plan_id and entity_plan_id != expected_plan_id)
         or (expected_plan_id and not entity_plan_id)
+        # Production with no configured plan_id cannot verify what was
+        # bought; sandbox/dev/test stay permissive (mock plan ids).
+        or (not expected_plan_id and _is_production_environment())
     )
     if mismatch:
         logger.error(
@@ -619,22 +794,49 @@ async def _promote_paid_pending(
             status=str(entity.get("status") or "") or None,
             reason="found paid by expiry sweep but notes/plan_id do not match",
         )
-        return await _drop_pending_checkout(db, user, sub_id, "paid but unmatched; admin alerted")
+        # The provider subscription is paid and would keep charging:
+        # cancel it and tombstone the id instead of just dropping our
+        # pending record. A failed cancel is alerted for manual action.
+        done, detail = await _cancel_razorpay_subscription_detailed(sub_id)
+        if not done:
+            await _write_admin_alert(
+                db,
+                "razorpay_cancel_failed",
+                user_id=str(user["_id"]),
+                subscription_id=sub_id,
+                error=detail,
+                reason="paid but unmatched pending subscription could not be cancelled",
+            )
+        return await _drop_pending_checkout(
+            db, user, sub_id, "paid but unmatched; cancelled + admin alerted",
+            tombstone=True,
+        )
     logger.warning(
         "Pending subscription %s for user=%s was paid without a processed "
         "webhook; promoting", sub_id, str(user.get("_id")),
     )
-    await _promote_subscription(db, user, plan_enum, billing_cycle, sub_id, entity)
+    await _promote_subscription(
+        db, user, plan_enum, billing_cycle, sub_id, entity,
+        charged=str(entity.get("status") or "").lower() == "charged",
+    )
     return True
 
 
 async def expire_stale_pending_checkouts(db) -> int:
-    """Background sweep: expire pending checkouts older than the TTL."""
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=PENDING_CHECKOUT_TTL_MINUTES)
-    users = await db.users.find({
+    """Background sweep: expire pending checkouts older than the TTL.
+
+    Queried by pending_plan only (oldest checkout first) so rows with
+    a missing/corrupt checkout_initiated_at are swept too instead of
+    blocking forever; _clear_stale_pending_checkout decides staleness.
+    """
+    cursor = db.users.find({
         "pending_plan": {"$in": [PlanType.Starter.value, PlanType.Pro.value]},
-        "checkout_initiated_at": {"$lte": cutoff},
-    }).to_list(500)
+    })
+    try:
+        cursor = cursor.sort("checkout_initiated_at", 1)
+    except Exception:
+        pass
+    users = await cursor.to_list(500)
     changed = 0
     for user in users:
         try:
@@ -645,6 +847,93 @@ async def expire_stale_pending_checkouts(db) -> int:
     if changed:
         logger.info("Expired/promoted %d stale pending checkout(s)", changed)
     return changed
+
+
+async def _expire_overdue_user(db, user: dict[str, Any], now: datetime) -> bool:
+    """Downgrade one paid user whose period ended beyond the grace
+    window (lost cancelled/halted webhook, past_due retries exhausted
+    without a halted event). Keeps the subscription id so a late
+    resumed/charged webhook can still restore the plan."""
+    if _normalize_user_plan(user) not in {PlanType.Starter, PlanType.Pro}:
+        return False
+    if str(user.get("subscription_status") or "").lower() in _TERMINAL_SUBSCRIPTION_STATES:
+        return False
+    current_end = _coerce_datetime(user.get("subscription_current_end"))
+    if current_end is None or now <= current_end + timedelta(days=OVERDUE_GRACE_DAYS):
+        return False
+    previous_plan = str(user.get("plan") or "paid")
+    result = await db.users.update_one(
+        {"_id": user["_id"], "plan": user.get("plan"),
+         "subscription_current_end": user.get("subscription_current_end")},
+        {"$set": {
+            "plan": PlanType.Free.value,
+            "dm_limit": get_plan_limits(PlanType.Free).get("dm_limit"),
+            "billing_cycle": None,
+            "last_billing_cycle": (
+                _valid_billing_cycle(user.get("billing_cycle"))
+                or _valid_billing_cycle(user.get("last_billing_cycle"))
+            ),
+            "subscription_status": "expired",
+            **_cleared_period_fields(),
+        }},
+    )
+    if getattr(result, "matched_count", 1) == 0:
+        return False
+    logger.warning(
+        "Expired overdue subscription for user=%s plan=%s current_end=%s "
+        "(grace %dd passed)", str(user.get("_id")), previous_plan,
+        current_end.isoformat(), OVERDUE_GRACE_DAYS,
+    )
+    await _enforce_rule_limit(db, user["_id"], PlanType.Free)
+    if user.get("email"):
+        try:
+            await send_subscription_expired_email(user["email"], previous_plan)
+        except Exception:
+            logger.warning("Failed to send subscription expired email to %s", user.get("email"))
+    return True
+
+
+async def expire_overdue_subscriptions(db) -> int:
+    """Reconcile paid entitlements whose current_end + grace passed.
+
+    Bounded batch; safe to run concurrently (guarded update)."""
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=OVERDUE_GRACE_DAYS)
+    users = await db.users.find({
+        "plan": {"$in": [PlanType.Starter.value, PlanType.Pro.value]},
+        "subscription_current_end": {"$lt": cutoff},
+    }).to_list(500)
+    changed = 0
+    for user in users:
+        try:
+            if await _expire_overdue_user(db, user, now):
+                changed += 1
+        except Exception:
+            logger.exception("Overdue-expiry sweep failed for user=%s", str(user.get("_id")))
+    if changed:
+        logger.info("Expired %d overdue subscription(s)", changed)
+    return changed
+
+
+async def retry_superseded_cancellations_sweep(db) -> int:
+    """Background retry for superseded-subscription cancels, so a
+    failed cancel no longer waits for the user's next checkout or
+    promotion (double billing until then). Bounded batch."""
+    users = await db.users.find(
+        {"superseded_razorpay_subscription_ids.0": {"$exists": True}}
+    ).to_list(200)
+    retried = 0
+    for user in users:
+        if not (user.get("superseded_razorpay_subscription_ids") or []):
+            continue
+        try:
+            await _retry_superseded_cancellations(db, user)
+            retried += 1
+        except Exception:
+            logger.exception(
+                "Superseded-cancel sweep failed for user=%s", str(user.get("_id"))
+            )
+    return retried
 
 
 async def billing_pending_expiry_background_loop(interval_seconds: int = 300) -> None:
@@ -660,7 +949,20 @@ async def billing_pending_expiry_background_loop(interval_seconds: int = 300) ->
         try:
             db = get_db()
             if db is not None:
-                await expire_stale_pending_checkouts(db)
+                # Each sweep isolated: one failing must not starve the
+                # others (pending expiry, overdue entitlement expiry,
+                # superseded-cancel retries).
+                for sweep in (
+                    expire_stale_pending_checkouts,
+                    expire_overdue_subscriptions,
+                    retry_superseded_cancellations_sweep,
+                ):
+                    try:
+                        await sweep(db)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Error in billing sweep %s", sweep.__name__)
         except asyncio.CancelledError:
             break
         except Exception:
@@ -1008,6 +1310,11 @@ async def razorpay_webhook(request: Request, db=Depends(get_db)):
     logger.info(f"Razorpay webhook: {event_type}")
 
     event_id = _header(request, "x-razorpay-event-id")
+    if not event_id:
+        # No provider event id: dedupe on the exact payload instead of
+        # bypassing the ledger (a redelivery of the same bytes is the
+        # same event; distinct events differ in payload/created_at).
+        event_id = "synthetic:" + hashlib.sha256(raw_body or b"").hexdigest()
     if not await _claim_razorpay_event(db, event_id, event_type):
         return {"status": "ok", "deduped": True}
 
@@ -1037,7 +1344,26 @@ async def _reject_plan_id_mismatch(
     """
     expected_plan_id = _resolve_razorpay_plan_id(plan_enum, billing_cycle)
     if not expected_plan_id:
-        return False
+        if not _is_production_environment():
+            return False
+        # Production must be able to prove which plan was bought; a
+        # missing RAZORPAY_PLAN_* config is a misconfiguration, not a
+        # reason to grant the plan unverified.
+        logger.error(
+            "Rejecting Razorpay event in production: no plan_id configured "
+            "for plan=%s cycle=%s subscription=%s",
+            plan_enum.value, billing_cycle, entity.get("id"),
+        )
+        await _write_admin_alert(
+            db,
+            "razorpay_plan_id_mismatch",
+            user_id=str(user_id) if user_id else None,
+            subscription_id=str(entity.get("id") or "") or None,
+            plan=plan_enum.value,
+            billing_cycle=billing_cycle,
+            reason="expected plan_id not configured in production",
+        )
+        return True
     entity_plan_id = str(entity.get("plan_id") or "")
     if hmac.compare_digest(entity_plan_id, expected_plan_id):
         return False
@@ -1058,7 +1384,112 @@ async def _reject_plan_id_mismatch(
     return True
 
 
+def _razorpay_event_time(event: dict[str, Any]) -> tuple[datetime | None, str]:
+    """(event timestamp, subscription id) for ordering.
+
+    Timestamp: top-level created_at, else payment/subscription entity
+    timestamps. None when the payload carries none (no ordering
+    possible; processing stays idempotent via match/tombstone checks).
+    """
+    payload_root = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+    sub_root = payload_root.get("subscription") if isinstance(payload_root.get("subscription"), dict) else {}
+    entity = sub_root.get("entity") if isinstance(sub_root.get("entity"), dict) else {}
+    pay_root = payload_root.get("payment") if isinstance(payload_root.get("payment"), dict) else {}
+    payment = pay_root.get("entity") if isinstance(pay_root.get("entity"), dict) else {}
+    sub_id = str(entity.get("id") or payment.get("subscription_id") or "")
+    for candidate in (
+        event.get("created_at"),
+        payment.get("created_at"),
+        entity.get("updated_at"),
+        entity.get("created_at"),
+    ):
+        parsed = _coerce_datetime(candidate)
+        if parsed is not None:
+            return parsed, sub_id
+    return None, sub_id
+
+
+async def _find_billing_event_user(db, event: dict[str, Any], sub_id: str):
+    payload_root = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+    sub_root = payload_root.get("subscription") if isinstance(payload_root.get("subscription"), dict) else {}
+    entity = sub_root.get("entity") if isinstance(sub_root.get("entity"), dict) else {}
+    notes = entity.get("notes") if isinstance(entity.get("notes"), dict) else {}
+    if notes.get("user_id"):
+        try:
+            user = await db.users.find_one({"_id": ObjectId(str(notes["user_id"]))})
+        except (InvalidId, TypeError):
+            user = None
+        if user is not None:
+            return user
+    if not sub_id:
+        return None
+    for query in (
+        {"razorpay_subscription_id": sub_id},
+        {"pending_razorpay_subscription_id": sub_id},
+        {"superseded_razorpay_subscription_ids": sub_id},
+    ):
+        user = await db.users.find_one(query)
+        if user is not None:
+            return user
+    return None
+
+
 async def _process_razorpay_event(db, event: dict[str, Any], event_type: str) -> dict[str, Any]:
+    """Ordering guard around _process_razorpay_event_inner.
+
+    Razorpay does not guarantee delivery order: a delayed halted /
+    pending / payment.failed from before a renewal must not downgrade
+    or past-due a renewed user, and a replayed old charged/resumed
+    must not resurrect a halted one. Events for the same subscription
+    older than the last successfully processed event are ignored.
+    The marker is written only after success, so a failed attempt's
+    retry (same event) is never blocked by its own marker.
+    """
+    event_time, sub_id = _razorpay_event_time(event)
+    user = None
+    if event_time is not None and sub_id:
+        user = await _find_billing_event_user(db, event, sub_id)
+        if user is not None:
+            last_at = _coerce_datetime(user.get("last_billing_event_at"))
+            last_sub = str(user.get("last_billing_event_subscription_id") or "")
+            relevant_subs = {
+                last_sub,
+                str(user.get("razorpay_subscription_id") or ""),
+                str(user.get("pending_razorpay_subscription_id") or ""),
+            }
+            if last_at is not None and sub_id in relevant_subs and event_time < last_at:
+                logger.warning(
+                    "Ignoring stale Razorpay event %s for subscription %s "
+                    "user=%s: event_at=%s last_processed_at=%s",
+                    event_type, sub_id, str(user.get("_id")),
+                    event_time.isoformat(), last_at.isoformat(),
+                )
+                return {"status": "ignored", "stale": True}
+    result = await _process_razorpay_event_inner(db, event, event_type)
+    # Only applied events advance the marker; an ignored event (e.g.
+    # authenticated-only activation) must not block the real charge
+    # that follows it.
+    if event_time is not None and sub_id and result.get("status") == "ok":
+        # Re-find: processing may have promoted/created the linkage.
+        user = await _find_billing_event_user(db, event, sub_id) or user
+        if user is not None:
+            last_at = _coerce_datetime(user.get("last_billing_event_at"))
+            last_sub = str(user.get("last_billing_event_subscription_id") or "")
+            # Never move the marker backwards: a delayed event for a
+            # superseded subscription must not erase the ordering
+            # protection of a newer event for the current one.
+            if last_at is None or event_time >= last_at:
+                await db.users.update_one(
+                    {"_id": user["_id"]},
+                    {"$set": {
+                        "last_billing_event_at": event_time,
+                        "last_billing_event_subscription_id": sub_id,
+                    }},
+                )
+    return result
+
+
+async def _process_razorpay_event_inner(db, event: dict[str, Any], event_type: str) -> dict[str, Any]:
     """Apply one claimed Razorpay event. Must stay idempotent: a retry
     after a mid-processing crash re-runs this from the top."""
     payload_root = event.get("payload") if isinstance(event.get("payload"), dict) else {}
@@ -1066,23 +1497,29 @@ async def _process_razorpay_event(db, event: dict[str, Any], event_type: str) ->
     entity = sub_root.get("entity") if isinstance(sub_root.get("entity"), dict) else {}
     notes = entity.get("notes") if isinstance(entity.get("notes"), dict) else {}
     incoming_sub_id = str(entity.get("id") or "")
+    event_created_at, _ = _razorpay_event_time(event)
 
     if event_type in ("subscription.activated", "subscription.resumed"):
         user_id = notes.get("user_id")
         plan_str = notes.get("plan")
-        billing_cycle = _normalize_billing_cycle(notes.get("billing_cycle"))
         if not (user_id and plan_str and incoming_sub_id):
             return {"status": "ignored"}
         plan_enum = get_plan_type(plan_str)
         if plan_enum not in {PlanType.Starter, PlanType.Pro}:
             logger.warning("Ignoring unsupported plan in webhook notes: %s", plan_str)
             return {"status": "ignored"}
-        # Entity must look like a live subscription for the claimed plan.
+        # Entity must look like a live, charged subscription for the
+        # claimed plan. "authenticated" is mandate-only: keep the
+        # pending checkout, grant nothing, cancel nothing.
         entity_status = str(entity.get("status") or "").lower()
-        if entity_status and entity_status not in {"active", "authenticated"}:
-            logger.warning("Ignoring activation with entity status=%s", entity_status)
+        if entity_status == _AUTHENTICATED_SUBSCRIPTION_STATE:
+            logger.info(
+                "Activation for %s is authenticated only (not charged); "
+                "keeping pending", incoming_sub_id,
+            )
             return {"status": "ignored"}
-        if await _reject_plan_id_mismatch(db, entity, plan_enum, billing_cycle, user_id):
+        if entity_status and entity_status not in _PAID_SUBSCRIPTION_STATES:
+            logger.warning("Ignoring activation with entity status=%s", entity_status)
             return {"status": "ignored"}
         try:
             user_object_id = ObjectId(user_id)
@@ -1135,7 +1572,14 @@ async def _process_razorpay_event(db, event: dict[str, Any], event_type: str) ->
             )
             return {"status": "ignored"}
 
-        await _promote_subscription(db, user_doc, plan_enum, billing_cycle, incoming_sub_id, entity)
+        billing_cycle = _resolve_billing_cycle(notes.get("billing_cycle"), user_doc)
+        if await _reject_plan_id_mismatch(db, entity, plan_enum, billing_cycle, user_id):
+            return {"status": "ignored"}
+        await _promote_subscription(
+            db, user_doc, plan_enum, billing_cycle, incoming_sub_id, entity,
+            event_created_at=event_created_at,
+            charged=entity_status == "charged",
+        )
 
     elif event_type == "subscription.charged":
         # A successful charge: promotes a pending upgrade on first
@@ -1150,48 +1594,80 @@ async def _process_razorpay_event(db, event: dict[str, Any], event_type: str) ->
         if user_doc is None:
             user_doc = await db.users.find_one({"pending_razorpay_subscription_id": incoming_sub_id})
         if user_doc is None:
-            logger.warning("Charged event for unknown subscription %s", incoming_sub_id)
+            # Superseded/tombstoned ids are known-dead: a late charge
+            # event for one is logged, not alerted. Anything else is
+            # money taken for a subscription we cannot attribute.
+            known_dead = await db.users.find_one(
+                {"superseded_razorpay_subscription_ids": incoming_sub_id}
+            ) or await db.users.find_one(
+                {"terminal_razorpay_subscription_ids": incoming_sub_id}
+            )
+            if known_dead is not None:
+                logger.warning(
+                    "Ignoring charged event for superseded/terminal "
+                    "subscription %s", incoming_sub_id,
+                )
+                return {"status": "ok"}
+            logger.error("Charged event for unknown subscription %s", incoming_sub_id)
+            await _write_admin_alert(
+                db,
+                "unknown_subscription_charged",
+                subscription_id=incoming_sub_id,
+                reason="subscription.charged for a subscription with no owner",
+            )
             return {"status": "ok"}
         if incoming_sub_id in [str(x) for x in (user_doc.get("terminal_razorpay_subscription_ids") or [])]:
             logger.warning("Ignoring charged event for terminal subscription %s", incoming_sub_id)
             return {"status": "ok"}
         current_plan = _normalize_user_plan(user_doc)
         if matched_active and current_plan in {PlanType.Starter, PlanType.Pro}:
-            cycle = _normalize_billing_cycle(user_doc.get("billing_cycle") or notes.get("billing_cycle"))
+            cycle = _resolve_billing_cycle(notes.get("billing_cycle"), user_doc)
             if await _reject_plan_id_mismatch(db, entity, current_plan, cycle, user_doc["_id"]):
                 return {"status": "ignored"}
-            update_set = {
+            # Renewal of the same subscription: update period dates
+            # the entity carries; keep stored ones it omits (clearing
+            # current_end here would disable overdue reconciliation).
+            period = _entity_period_fields(
+                entity, event_created_at=event_created_at, charged=True
+            )
+            update_set: dict[str, Any] = {
                 "subscription_status": "active",
-                "subscription_last_charged_at": datetime.now(timezone.utc),
+                "billing_cycle": cycle,
+                "last_billing_cycle": cycle,
+                "subscription_last_charged_at": period["subscription_last_charged_at"],
             }
-            if entity.get("current_end"):
-                try:
-                    update_set["subscription_current_end"] = datetime.fromtimestamp(
-                        int(entity["current_end"]), tz=timezone.utc
-                    )
-                except (TypeError, ValueError, OverflowError):
-                    pass
+            for key in (
+                "subscription_current_start",
+                "subscription_current_end",
+                "subscription_next_charge_at",
+            ):
+                if period[key] is not None:
+                    update_set[key] = period[key]
             await db.users.update_one({"_id": user_doc["_id"]}, {"$set": update_set})
+            await _restore_auto_deactivated_rules(db, user_doc["_id"], current_plan)
             return {"status": "ok"}
         # Pending first charge, or halted/paused restore: need the plan.
         notes_user = str(notes.get("user_id") or "")
         if notes_user and notes_user != str(user_doc["_id"]):
             logger.warning("Charged event notes.user_id does not match owner of %s", incoming_sub_id)
             return {"status": "ignored"}
-        plan_value = notes.get("plan") or (user_doc.get("pending_plan") if not matched_active else None)
+        plan_value = (
+            notes.get("plan")
+            or (user_doc.get("pending_plan") if not matched_active else None)
+            # Halted/paused restore with no notes plan: the plan the
+            # user was on before downgrade is not stored separately;
+            # notes normally carry it. Nothing safe to guess here.
+        )
         plan_enum = get_plan_type(str(plan_value or ""))
         if plan_enum not in {PlanType.Starter, PlanType.Pro}:
             logger.warning("Charged event for inactive subscription %s without a paid plan", incoming_sub_id)
             return {"status": "ok"}
-        billing_cycle = _normalize_billing_cycle(
-            notes.get("billing_cycle") or user_doc.get("pending_plan_billing_cycle")
-        )
+        billing_cycle = _resolve_billing_cycle(notes.get("billing_cycle"), user_doc)
         if await _reject_plan_id_mismatch(db, entity, plan_enum, billing_cycle, user_doc["_id"]):
             return {"status": "ignored"}
-        await _promote_subscription(db, user_doc, plan_enum, billing_cycle, incoming_sub_id, entity)
-        await db.users.update_one(
-            {"_id": user_doc["_id"]},
-            {"$set": {"subscription_last_charged_at": datetime.now(timezone.utc)}},
+        await _promote_subscription(
+            db, user_doc, plan_enum, billing_cycle, incoming_sub_id, entity,
+            event_created_at=event_created_at, charged=True,
         )
 
     elif event_type == "subscription.pending":
@@ -1308,8 +1784,15 @@ async def _process_razorpay_event(db, event: dict[str, Any], event_type: str) ->
             "dm_limit": get_plan_limits(PlanType.Free).get("dm_limit"),
             "razorpay_subscription_id": incoming_sub_id if keep_id else None,
             "billing_cycle": None,
+            # Preserved so a resumed/charged restore (or a notes-less
+            # webhook) keeps quarterly/yearly instead of monthly.
+            "last_billing_cycle": (
+                _valid_billing_cycle(user_doc.get("billing_cycle"))
+                or _valid_billing_cycle(user_doc.get("last_billing_cycle"))
+            ),
             "subscription_status": event_type.split(".")[-1],
             "terminal_razorpay_subscription_ids": terminal_ids if not keep_id else user_doc.get("terminal_razorpay_subscription_ids") or [],
+            **_cleared_period_fields(),
         }
         # A distinct pending checkout (e.g. re-purchase after a halt)
         # must survive the old subscription's terminal event.
@@ -1335,13 +1818,23 @@ async def _process_razorpay_event(db, event: dict[str, Any], event_type: str) ->
     return {"status": "ok"}
 
 
+def _iso_or_none(value: Any) -> str | None:
+    parsed = _coerce_datetime(value)
+    return parsed.isoformat() if parsed is not None else None
+
+
 @router.get("/status")
 async def get_billing_status(user=Depends(get_current_user), db=Depends(get_db)):
     # On-read expiry (60 min, Razorpay-checked): a paid-but-unwebhooked
     # upgrade is promoted here even if the background sweep has not run.
+    # On-read overdue reconciliation likewise expires a paid plan whose
+    # period + grace passed without a terminal webhook.
     if db is not None and hasattr(db, "users"):
         try:
-            if await _clear_stale_pending_checkout(db, user):
+            changed = await _clear_stale_pending_checkout(db, user)
+            if await _expire_overdue_user(db, user, datetime.now(timezone.utc)):
+                changed = True
+            if changed:
                 user = await db.users.find_one({"_id": user["_id"]}) or user
         except Exception:
             logger.exception("On-read pending expiry failed for user=%s", str(user.get("_id")))
@@ -1366,6 +1859,10 @@ async def get_billing_status(user=Depends(get_current_user), db=Depends(get_db))
         "is_checkout_pending": pending_plan is not None,
         "current_billing_cycle": current_billing_cycle,
         "pending_billing_cycle": pending_billing_cycle,
+        "current_period_start": _iso_or_none(user.get("subscription_current_start")),
+        "current_period_end": _iso_or_none(user.get("subscription_current_end")),
+        "next_charge_at": _iso_or_none(user.get("subscription_next_charge_at")),
+        "last_charged_at": _iso_or_none(user.get("subscription_last_charged_at")),
         "upgrade_notice": upgrade_notice_for({
             "current_plan": current_plan.value,
             "is_active_paid": is_active_paid,

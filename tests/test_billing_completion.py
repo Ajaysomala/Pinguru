@@ -224,7 +224,10 @@ def test_pending_not_expired_before_60_minutes(rzp, monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("paid_status", ["active", "authenticated", "charged"])
+# "authenticated" (mandate only, no charge) used to be parametrized
+# here as paid; that enshrined the bug fixed in the billing-lifecycle
+# pass — see test_sweep_authenticated_pending_kept_not_promoted below.
+@pytest.mark.parametrize("paid_status", ["active", "charged"])
 def test_sweep_promotes_paid_pending_and_cancels_replaced(rzp, monkeypatch, paid_status):
     user = starter_user()
     db = make_db(user)
@@ -249,6 +252,26 @@ def test_sweep_promotes_paid_pending_and_cancels_replaced(rzp, monkeypatch, paid
         assert "sub_old" in user["terminal_razorpay_subscription_ids"]
         assert user["superseded_razorpay_subscription_ids"] == []
         assert db.admin_alerts.docs == []
+
+    asyncio.run(run())
+
+
+def test_sweep_authenticated_pending_kept_not_promoted(rzp, monkeypatch):
+    """Authenticated = mandate only, no charge: sweep must not promote
+    to paid nor cancel the replaced plan; pending is kept."""
+    user = starter_user()
+    db = make_db(user)
+    calls = fake_httpx(monkeypatch, lambda m, u, k: (200, {
+        "id": "sub_new", "status": "authenticated", "plan_id": "plan_pro_m",
+        "notes": {"user_id": str(user["_id"]), "plan": "pro", "billing_cycle": "monthly"},
+    }))
+
+    async def run():
+        assert await billing.expire_stale_pending_checkouts(db) == 0
+        assert user["plan"] == "starter"
+        assert user["razorpay_subscription_id"] == "sub_old"
+        assert user["pending_plan"] == "pro"
+        assert [c for c in calls if c[0] == "POST"] == []  # nothing cancelled
 
     asyncio.run(run())
 

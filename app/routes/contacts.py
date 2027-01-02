@@ -4,6 +4,7 @@ from app.database import get_db
 from app.routes.auth import get_current_user
 from app.models.models import get_plan_limits
 from app.security import limiter
+from app.services.contact_limits import count_contacts_this_month
 
 router = APIRouter()
 
@@ -64,8 +65,11 @@ async def contact_stats(
     user_id = str(user["_id"])
     plan_limits = get_plan_limits(user.get("plan", "free"))
     total = await db.contacts.count_documents({"user_id": user_id})
+    # The limit is monthly; "total" stays lifetime for display compat.
+    contacts_this_month = await count_contacts_this_month(db, user_id)
     return {
         "total": total,
+        "contacts_this_month": contacts_this_month,
         "limit": plan_limits.get("contacts_limit"),
     }
 

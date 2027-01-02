@@ -165,7 +165,16 @@ class UserInDB(BaseModel):
     razorpay_subscription_id: Optional[str] = None
     pending_razorpay_subscription_id: Optional[str] = None
     subscription_status: Optional[str] = None
+    subscription_current_start: Optional[datetime] = None
     subscription_current_end: Optional[datetime] = None
+    subscription_next_charge_at: Optional[datetime] = None
+    subscription_last_charged_at: Optional[datetime] = None
+    # Cycle of the last paid subscription, preserved across a
+    # halted/paused downgrade so restores keep quarterly/yearly.
+    last_billing_cycle: Optional[str] = None
+    # Webhook ordering guard: last applied Razorpay event per user.
+    last_billing_event_at: Optional[datetime] = None
+    last_billing_event_subscription_id: Optional[str] = None
     # Sandbox test accounts (*@test1234.com). Only ever created/usable
     # when ENVIRONMENT is development/staging/test AND SANDBOX_MODE=true;
     # production refuses to boot with sandbox enabled.

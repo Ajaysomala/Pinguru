@@ -468,7 +468,13 @@ async def toggle_rule(rule_id: str, db=Depends(get_db), user=Depends(get_current
                 raise HTTPException(status_code=403, detail="Rule limit reached. Upgrade your plan or deactivate an existing rule.")
     await db.automation_rules.update_one(
         {"_id": rule_object_id, "user_id": str(user["_id"])},
-        {"$set": {"is_active": new_status}},
+        # Manual toggle: clear any billing auto-deactivation marker so
+        # a later upgrade/restore never overrides this choice.
+        {"$set": {
+            "is_active": new_status,
+            "auto_deactivated_by_billing": False,
+            "auto_deactivated_at": None,
+        }},
     )
     return {"rule_id": rule_id, "is_active": new_status}
 
@@ -656,4 +662,4 @@ async def delete_rule(rule_id: str, db=Depends(get_db), user=Depends(get_current
     result = await db.automation_rules.delete_one({"_id": rule_object_id, "user_id": str(user["_id"])})
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Rule not found")
-    return {"deleted": True}
+    return {"deleted": True}
