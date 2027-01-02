@@ -293,7 +293,12 @@ async def simulate_billing_webhook(
             plan = plan_for_test_email(user.get("email") or "")
         if plan not in (PlanType.Starter, PlanType.Pro):
             plan = PlanType.Starter
-        billing_cycle = str(data.billing_cycle or user.get("billing_cycle") or "monthly")
+        billing_cycle = str(
+            data.billing_cycle
+            or user.get("billing_cycle")
+            or user.get("last_billing_cycle")
+            or "monthly"
+        )
     if not sub_id:
         raise HTTPException(status_code=400, detail="No subscription to simulate against. Start checkout or log in as starter@/pro@ first.")
 

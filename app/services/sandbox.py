@@ -15,6 +15,7 @@ SAFETY MODEL (non-negotiable, see docs/SANDBOX_TESTING.md):
 """
 from __future__ import annotations
 
+import calendar
 import hmac
 import logging
 import re
@@ -348,6 +349,24 @@ def sandbox_plan_id(plan: PlanType, billing_cycle: str) -> str:
     return f"plan_sandbox_{plan.value}_{billing_cycle}"
 
 
+def add_months(moment: datetime, months: int) -> datetime:
+    """Calendar month addition with day clamping (Jan 31 -> Feb 28,
+    Jan 31 2028 -> Feb 29), matching how subscription periods roll."""
+    month_index = moment.year * 12 + (moment.month - 1) + months
+    year, month = divmod(month_index, 12)
+    month += 1
+    day = min(moment.day, calendar.monthrange(year, month)[1])
+    return moment.replace(year=year, month=month, day=day)
+
+
+_CYCLE_MONTHS = {"monthly": 1, "quarterly": 3, "yearly": 12}
+
+
+def cycle_period_end(start: datetime, billing_cycle: str) -> datetime:
+    months = _CYCLE_MONTHS.get(str(billing_cycle or "monthly").strip().lower(), 1)
+    return add_months(start, months)
+
+
 def build_razorpay_event(
     *,
     event_type: str,
@@ -370,12 +389,17 @@ def build_razorpay_event(
         "subscription.pending": "pending",
     }
     now = _utcnow()
+    # Cycle-aware period (was always +30d): monthly/quarterly/yearly
+    # sandbox subscriptions exercise real period boundaries, including
+    # month-end and leap-year clamping.
+    period_end = cycle_period_end(now, billing_cycle)
     entity: dict[str, Any] = {
         "id": subscription_id,
         "plan_id": plan_id or sandbox_plan_id(plan, billing_cycle),
         "status": status_by_event.get(event_type, "active"),
         "current_start": int(now.timestamp()),
-        "current_end": int((now + timedelta(days=30)).timestamp()),
+        "current_end": int(period_end.timestamp()),
+        "charge_at": int(period_end.timestamp()),
         "notes": {
             "user_id": str(user["_id"]),
             "plan": plan.value,

@@ -26,6 +26,7 @@ from app.services.dm_delivery import (
 from app.services.instagram import InstagramService, is_permanent_meta_auth_error
 from app.services.language_matching import matched_keyword as _multilingual_matched_keyword
 from app.services.language_matching import multilingual_keyword_match
+from app.services.contact_limits import count_contacts_this_month
 from app.services.whatsapp import normalize_phone as _normalize_whatsapp_phone
 from bson import ObjectId
 
@@ -258,10 +259,14 @@ async def _ensure_contact_create_allowed(db, user: dict[str, Any], ig_user_id: s
         return True
 
     contact_limit = int(get_plan_limits(PlanType.Free).get("contacts_limit") or 0)
-    total_contacts = await db.contacts.count_documents({"user_id": str(user["_id"])})
+    # Monthly, not lifetime: plans sell 500 contacts/month, so only
+    # contacts first seen this calendar month count (legacy
+    # timestamp-less rows count as current month; see contact_limits).
+    # Existing contacts were returned True above and stay DM-able.
+    total_contacts = await count_contacts_this_month(db, user["_id"])
     if contact_limit and total_contacts >= contact_limit:
         logger.warning(
-            "Free plan contact limit reached (%d/%d) for user %s; skipping new contact %s",
+            "Free plan monthly contact limit reached (%d/%d) for user %s; skipping new contact %s",
             total_contacts,
             contact_limit,
             user.get("_id"),
